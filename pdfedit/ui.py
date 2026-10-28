@@ -2,25 +2,26 @@
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import os
 import sys
 from collections import OrderedDict
 
 from PySide6.QtCore import QByteArray, QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontDatabase, QIcon, QImage, QKeySequence,
-                           QPainter, QPen, QPixmap, QTextCursor)
+                           QPainter, QPen, QPixmap, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QColorDialog, QComboBox,
                                QDockWidget, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
                                QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QScrollArea, QToolBar, QToolButton, QWidget)
+                               QScrollArea, QTextEdit, QToolBar, QToolButton, QWidget)
 
-from .core import OVERFLOW, EditError, PdfDoc, fitz, style_of, text_fits
+from .core import OVERFLOW, CStyle, EditError, PdfDoc, fitz
 
 MARGIN, GAP, CACHE_PAGES = 18, 14, 14
 UI_FONTS = {"sans": "Arial", "serif": "Times New Roman", "mono": "Courier New"}
 TOOLS = {  # id -> (libellé, raccourci, aide)
-    "edit": ("Éditer le texte", "Ctrl+1", "Cliquez un bloc pour le modifier. Poignées = redimensionner, bord ou ✥ = déplacer. Ctrl+Entrée / ✓ / clic ailleurs = valider, Échap = annuler."),
+    "edit": ("Éditer le texte", "Ctrl+1", "Cliquez un bloc. Seul ce que vous modifiez change ; G / I / couleur / taille s'appliquent à la sélection. ✓, Ctrl+Entrée ou clic ailleurs = valider, Échap = annuler."),
     "text": ("Ajouter du texte", "Ctrl+2", "Cliquez (ou glissez pour tracer la boîte), puis tapez. Poignées = redimensionner, ✥ = déplacer."),
     "highlight": ("Surligner", "Ctrl+3", "Glissez sur le texte à surligner."),
     "rect": ("Rectangle", "Ctrl+4", "Glissez pour dessiner un rectangle (couleur choisie)."),
@@ -58,35 +59,53 @@ def qt_family(choice, fallback: str) -> str:
     return _QT_FAMILIES[choice.key] or fallback
 
 
+PROP = 0x100001  # QTextFormat.UserProperty + 1 : id du style PDF de chaque caractère
+
+
 class TextFrame(QWidget):
-    """Boîte d'écriture posée sur la page, à la taille exacte du futur texte PDF, avec la même
-    police : poignées pour redimensionner, bord ou ✥ pour déplacer, barre avec taille / gras /
-    italique / couleur / valider / annuler, bordure rouge si le texte déborde."""
+    """Boîte d'écriture posée sur la page.
+
+    mode "block" : bloc existant. Chaque caractère garde sa police, sa taille et sa couleur ; gras,
+        italique, couleur et taille ne s'appliquent qu'à la sélection ; seules les parties modifiées
+        seront réécrites dans le PDF (rien d'autre ne bouge). Déplaçable (✥ ou bord).
+    mode "box" : nouveau texte dans une boîte redimensionnable (poignées), retour à la ligne auto."""
     done = Signal(bool)  # True = valider
 
-    def __init__(self, canvas: "Canvas", pno: int, rect, text: str, size: float, color, bold: bool,
-                 italic: bool, family: str, nowrap: bool, lineheight, font_fn, on_commit):
+    def __init__(self, canvas: "Canvas", pno: int, rect, lines: list, styles: list, mode: str,
+                 fit_fn, on_commit):
         super().__init__(canvas)
-        self.canvas, self.pno, self.r = canvas, pno, fitz.Rect(rect)
-        self.size, self.color, self.bold, self.italic = size, tuple(color), bold, italic
-        self.family, self.nowrap, self.lineheight = family, nowrap, lineheight
-        self.font_fn, self.on_commit = font_fn, on_commit
-        self.choice = None
+        self.canvas, self.pno, self.mode = canvas, pno, mode
+        self.r, self.r0 = fitz.Rect(rect), fitz.Rect(rect)
+        self.styles = list(styles)
+        self.fit_fn, self.on_commit = fit_fn, on_commit
+        counts: dict = {}
+        for line in lines:
+            for _, sid in line:
+                counts[sid] = counts.get(sid, 0) + 1
+        self.default_sid = max(counts, key=counts.get) if counts else 0
         self.overflow = False
-        self.origin = None  # (page, rect) du bloc d'origine, estompé pendant l'édition
-        self._drag = None  # (mode, position globale de départ, rect de départ)
+        self.origin = None  # (page, rect) du bloc d'origine, estompé s'il est déplacé
+        self._drag = None   # (mode, position globale de départ, rect de départ)
+        self._sync = False
+        self._zoom = canvas.zoom
+        self._content = QSize(0, 0)
         self.setMouseTracking(True)
 
-        self.edit = QPlainTextEdit(self)
+        self.edit = QTextEdit(self)
+        self.edit.setAcceptRichText(False)
         self.edit.setFrameShape(QFrame.Shape.NoFrame)
-        self.edit.document().setDocumentMargin(0)
-        self.edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap if nowrap
-                                  else QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.edit.document().setDocumentMargin(1)
+        self.edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap if mode == "block"
+                                  else QTextEdit.LineWrapMode.WidgetWidth)
         self.edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.edit.setPlainText(text)
+        self.edit.setStyleSheet("QTextEdit{background:#fffff4;"
+                                "selection-background-color:#4c8bf5;selection-color:white;}")
+        self._fill(lines)
         self.edit.installEventFilter(self)
         self.edit.textChanged.connect(self.schedule_check)
+        self.edit.cursorPositionChanged.connect(self.sync_bar)
+        self.edit.selectionChanged.connect(self.sync_bar)
 
         self.bar = QFrame(canvas)
         self.bar.setObjectName("bar")
@@ -101,19 +120,17 @@ class TextFrame(QWidget):
         self.spin.setDecimals(1)
         self.spin.setSingleStep(0.5)
         self.spin.setSuffix(" pt")
-        self.spin.setValue(round(size, 1))
-        self.spin.setToolTip("Taille du texte")
-        self.spin.valueChanged.connect(self.on_size)
+        self.spin.setToolTip("Taille de la sélection")
+        self.spin.valueChanged.connect(lambda v: self._sync or self.restyle(size=round(float(v), 2)))
         self.b_bold, self.b_italic, self.b_color = QToolButton(), QToolButton(), QToolButton()
         self.b_bold.setText("G")
-        self.b_bold.setToolTip("Gras")
+        self.b_bold.setToolTip("Gras sur la sélection")
         self.b_italic.setText("I")
-        self.b_italic.setToolTip("Italique")
-        for btn, val in ((self.b_bold, bold), (self.b_italic, italic)):
+        self.b_italic.setToolTip("Italique sur la sélection")
+        for btn, key in ((self.b_bold, "bold"), (self.b_italic, "italic")):
             btn.setCheckable(True)
-            btn.setChecked(val)
-            btn.toggled.connect(self.on_style)
-        self.b_color.setToolTip("Couleur du texte")
+            btn.clicked.connect(lambda checked, k=key: self.restyle(**{k: bool(checked)}))
+        self.b_color.setToolTip("Couleur de la sélection")
         self.b_color.clicked.connect(self.on_color)
         self.font_label = QLabel()
         self.font_label.setObjectName("font")
@@ -128,67 +145,167 @@ class TextFrame(QWidget):
         for w in (self.grip, self.spin, self.b_bold, self.b_italic, self.b_color, self.font_label,
                   self.state, ok, ko):
             lay.addWidget(w)
+        if mode == "block":
+            self.grip.setToolTip("Déplacer tout le bloc (il sera alors entièrement réécrit)")
 
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self.check)
-        self._update_color()
         self.check()
+        self.sync_bar()
         self.show()
         self.bar.show()
         self.edit.setFocus()
         self.edit.moveCursor(QTextCursor.MoveOperation.End)
 
-    # ---- style
-    def _update_color(self) -> None:
-        c = QColor.fromRgbF(*self.color)
-        pm = QPixmap(14, 14)
-        pm.fill(c)
-        self.b_color.setIcon(QIcon(pm))
-        ink = c.name() if c.lightnessF() < 0.6 else "#111111"  # texte clair -> affiché foncé pour rester lisible
-        self.edit.setStyleSheet(f"QPlainTextEdit{{background:#fffff4;color:{ink};"
-                                "selection-background-color:#4c8bf5;selection-color:white;}")
+    # ---- styles <-> formats Qt
+    def _sid(self, st: CStyle) -> int:
+        try:
+            return self.styles.index(st)
+        except ValueError:
+            self.styles.append(st)
+            return len(self.styles) - 1
 
-    def on_style(self, *_):
-        self.bold, self.italic = self.b_bold.isChecked(), self.b_italic.isChecked()
-        self.check()
+    def _fmt(self, sid: int) -> QTextCharFormat:
+        st = self.styles[sid]
+        fc = self.canvas.pdf.display_font(self.pno, st)
+        f = QTextCharFormat()
+        f.setFontFamilies([qt_family(fc, UI_FONTS.get(st.family, "Arial"))])
+        f.setFontPointSize(max(2.0, st.size * self.canvas.zoom * 72.0 / max(1, self.canvas.logicalDpiY())))
+        f.setFontWeight(700 if st.bold else 400)
+        f.setFontItalic(st.italic)
+        f.setFontHintingPreference(QFont.HintingPreference.PreferNoHinting)  # largeurs fidèles au PDF
+        c = QColor.fromRgbF(*st.color)
+        f.setForeground(c if c.lightnessF() < 0.6 else QColor("#111111"))  # texte clair affiché foncé
+        f.setProperty(PROP, sid)
+        return f
+
+    def _fill(self, lines: list) -> None:
+        doc = self.edit.document()
+        doc.clear()
+        cur = QTextCursor(doc)
+        for i, line in enumerate(lines):
+            if i:
+                cur.insertBlock()
+            run, run_sid = "", None
+            for c, sid in line:
+                if run and sid != run_sid:
+                    cur.insertText(run, self._fmt(run_sid))
+                    run = ""
+                run += c
+                run_sid = sid
+            if run:
+                cur.insertText(run, self._fmt(run_sid))
+        if doc.isEmpty():
+            self.edit.setCurrentCharFormat(self._fmt(self.default_sid))
+
+    def lines(self) -> list:
+        """Contenu de l'éditeur : [[(caractère, id de style)]] par ligne."""
+        out = []
+        blk = self.edit.document().begin()
+        while blk.isValid():
+            text = blk.text()
+            sids = [None] * len(text)
+            for fr in blk.textFormats():
+                sid = fr.format.property(PROP)
+                for j in range(fr.start, min(len(text), fr.start + fr.length)):
+                    sids[j] = sid
+            line, last = [], self.default_sid
+            for c, sid in zip(text, sids):
+                if not isinstance(sid, int) or not 0 <= sid < len(self.styles):
+                    sid = last
+                line.append((c, sid))
+                last = sid
+            out.append(line)
+            blk = blk.next()
+        return out
+
+    def _sid_at(self, cur: QTextCursor) -> int:
+        c = QTextCursor(cur)
+        if c.hasSelection():
+            c.setPosition(min(c.selectionStart(), c.selectionEnd()) + 1)
+        sid = c.charFormat().property(PROP)
+        if not isinstance(sid, int):
+            c.movePosition(QTextCursor.MoveOperation.NextCharacter)
+            sid = c.charFormat().property(PROP)
+        if not isinstance(sid, int):
+            sid = self.edit.currentCharFormat().property(PROP)
+        return sid if isinstance(sid, int) and 0 <= sid < len(self.styles) else self.default_sid
+
+    # ---- mise en forme de la sélection
+    def restyle(self, **chg) -> None:
+        cur = self.edit.textCursor()
+        derive = lambda sid: self._sid(dataclasses.replace(self.styles[sid], **chg))  # noqa: E731
+        if not cur.hasSelection():  # pas de sélection : s'applique au texte tapé ensuite
+            self.edit.setCurrentCharFormat(self._fmt(derive(self._sid_at(cur))))
+        else:
+            c = QTextCursor(self.edit.document())
+            for i in range(cur.selectionStart(), cur.selectionEnd()):
+                c.setPosition(i)
+                c.setPosition(i + 1, QTextCursor.MoveMode.KeepAnchor)
+                sid = c.charFormat().property(PROP)
+                if isinstance(sid, int) and 0 <= sid < len(self.styles):
+                    c.setCharFormat(self._fmt(derive(sid)))
+        self.edit.setFocus()
+        self.sync_bar()
+        self.schedule_check()
 
     def on_color(self, *_):
-        col = QColorDialog.getColor(QColor.fromRgbF(*self.color), self, "Couleur du texte")
+        st = self.styles[self._sid_at(self.edit.textCursor())]
+        cur = self.edit.textCursor()  # la boîte de dialogue ferait perdre la sélection
+        col = QColorDialog.getColor(QColor.fromRgbF(*st.color), self, "Couleur de la sélection")
+        self.edit.setTextCursor(cur)
         if col.isValid():
-            self.color = (col.redF(), col.greenF(), col.blueF())
-            self._update_color()
-        self.edit.setFocus()
+            self.restyle(color=(col.redF(), col.greenF(), col.blueF()))
 
-    def style(self) -> dict:
-        return {"size": self.size, "color": self.color, "bold": self.bold, "italic": self.italic}
+    def sync_bar(self) -> None:
+        st = self.styles[self._sid_at(self.edit.textCursor())]
+        self._sync = True
+        self.spin.setValue(st.size)
+        self.b_bold.setChecked(st.bold)
+        self.b_italic.setChecked(st.italic)
+        self._sync = False
+        pm = QPixmap(14, 14)
+        pm.fill(QColor.fromRgbF(*st.color))
+        self.b_color.setIcon(QIcon(pm))
+        fc = self.canvas.pdf.display_font(self.pno, st)
+        self.font_label.setText(f"  {fc.label}  ")
+        self.font_label.setToolTip("Police du caractère sous le curseur")
 
     # ---- placement
+    def _px(self, v: float) -> int:
+        return round(v * self.canvas.zoom)
+
     def px_rect(self) -> QRect:
-        z, o = self.canvas.zoom, self.canvas.rects[self.pno].topLeft()
-        return QRect(int(o.x() + self.r.x0 * z), int(o.y() + self.r.y0 * z),
-                     max(8, round(self.r.width * z)), max(8, round(self.r.height * z)))
+        o = self.canvas.rects[self.pno].topLeft()
+        x, y = int(o.x() + self.r.x0 * self.canvas.zoom), int(o.y() + self.r.y0 * self.canvas.zoom)
+        w, h = max(8, self._px(self.r.width)), max(8, self._px(self.r.height))
+        if self.mode == "block":  # la boîte suit le texte (affichage seulement, le PDF garde sa mise en page)
+            w, h = max(w, self._content.width()), max(h, self._content.height())
+        return QRect(x, y, w, h)
 
     def reposition(self) -> None:
+        if abs(self._zoom - self.canvas.zoom) > 1e-6:  # zoom changé : polices de l'éditeur à l'échelle
+            self._zoom = self.canvas.zoom
+            pos = self.edit.textCursor().position()
+            blocked = self.edit.blockSignals(True)
+            self._fill(self.lines())
+            self.edit.blockSignals(blocked)
+            c = self.edit.textCursor()
+            c.setPosition(min(pos, len(self.edit.toPlainText())))
+            self.edit.setTextCursor(c)
+            self._measure()
         pr = self.px_rect()
         self.setGeometry(pr.adjusted(-M, -M, M, M))
         self.edit.setGeometry(M, M, pr.width(), pr.height())
-        self._apply_font()
         self._place_bar()
         self.update()
         self.canvas.update()
 
-    def _apply_font(self) -> None:
-        fam = qt_family(self.choice, UI_FONTS.get(self.family, "Arial")) if self.choice else \
-            UI_FONTS.get(self.family, "Arial")
-        f = QFont(fam)
-        f.setPointSizeF(max(2.0, self.size * self.canvas.zoom * 72.0 / max(1, self.canvas.logicalDpiY())))
-        f.setBold(self.bold)
-        f.setItalic(self.italic)
-        f.setKerning(True)
-        f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)  # largeurs fidèles au PDF
-        self.edit.setFont(f)
+    def _measure(self) -> None:
+        doc = self.edit.document()
+        self._content = QSize(int(doc.idealWidth()) + 6, int(doc.size().height()) + 2)
 
     def _place_bar(self) -> None:
         self.bar.adjustSize()
@@ -208,21 +325,16 @@ class TextFrame(QWidget):
         self.bar.deleteLater()
         self.deleteLater()
 
-    # ---- débordement
+    # ---- contrôle
     def schedule_check(self) -> None:
         self.timer.start()
 
     def check(self) -> bool:
-        text = self.edit.toPlainText()
-        choice = self.font_fn(self.bold, self.italic, text)
-        if self.choice is None or choice.key != self.choice.key:
-            self.choice = choice
-            self.reposition()
-        self.font_label.setText(f"  {choice.label}  ")
-        self.font_label.setToolTip("Police utilisée dans le PDF" + (
-            "" if choice.original else " (la police d'origine ne contient pas tous vos caractères, "
-                                       "ou le style a changé)"))
-        self.overflow = not text_fits(self.r, text, choice.font, self.size, self.lineheight, self.nowrap)
+        if self.mode == "block":
+            self._measure()
+            self.overflow = False
+        else:
+            self.overflow = not self.fit_fn(self.lines(), self.styles, fitz.Rect(self.r))
         self.state.setVisible(self.overflow)
         bg = "#c5221f" if self.overflow else "#2b5fb8"
         self.bar.setStyleSheet(
@@ -231,14 +343,8 @@ class TextFrame(QWidget):
             "QToolButton{color:white;font-weight:bold;padding:2px 6px;border:none;border-radius:3px;}"
             "QToolButton:hover{background:rgba(255,255,255,0.18);}"
             "QToolButton:checked{background:rgba(255,255,255,0.35);}")
-        self._place_bar()
-        self.update()
-        return not self.overflow
-
-    def on_size(self, v: float) -> None:
-        self.size = float(v)
         self.reposition()
-        self.schedule_check()
+        return not self.overflow
 
     def commit(self) -> bool:
         if not self.check():
@@ -250,6 +356,8 @@ class TextFrame(QWidget):
 
     # ---- poignées / déplacement
     def _handles(self) -> dict:
+        if self.mode == "block":
+            return {}
         w, h, s = self.width(), self.height(), HANDLE
         xs = {"l": 0, "c": (w - s) // 2, "r": w - s}
         ys = {"t": 0, "m": (h - s) // 2, "b": h - s}
@@ -298,15 +406,14 @@ class TextFrame(QWidget):
             r = r0 + (dx, dy, dx, dy)
         else:
             kx, ky = mode
-            min_w, min_h = 12.0, self.size * 1.2
             if kx == "l":
-                r.x0 = min(max(0.0, r0.x0 + dx), r.x1 - min_w)
+                r.x0 = min(max(0.0, r0.x0 + dx), r.x1 - 12)
             elif kx == "r":
-                r.x1 = max(min(pw, r0.x1 + dx), r.x0 + min_w)
+                r.x1 = max(min(pw, r0.x1 + dx), r.x0 + 12)
             if ky == "t":
-                r.y0 = min(max(0.0, r0.y0 + dy), r.y1 - min_h)
+                r.y0 = min(max(0.0, r0.y0 + dy), r.y1 - 8)
             elif ky == "b":
-                r.y1 = max(min(ph, r0.y1 + dy), r.y0 + min_h)
+                r.y1 = max(min(ph, r0.y1 + dy), r.y0 + 8)
         self.r = r
         self.reposition()
         self.schedule_check()
@@ -530,7 +637,7 @@ class Canvas(QWidget):
             return QRectF(o.x() + rect.x0 * z, o.y() + rect.y0 * z, rect.width * z, rect.height * z)
 
         fr = self.frame
-        if fr and fr.origin and fr.origin[0] == pno:  # l'ancien emplacement, qui sera effacé
+        if fr and fr.origin and fr.origin[0] == pno and (fr.r.x0, fr.r.y0) != (fr.r0.x0, fr.r0.y0):
             p.fillRect(px(fr.origin[1]), QColor(255, 255, 255, 215))
         if self.tool == "edit" and not self.pdf.doc[pno].rotation:
             p.setPen(QPen(QColor(76, 139, 245, 120), 1, Qt.PenStyle.DotLine))
@@ -652,12 +759,10 @@ class Canvas(QWidget):
             self.error.emit(f"Erreur : {ex}")
 
     # ------------------------------------------------------------------ boîte d'écriture
-    def _open_frame(self, pno, rect, text, size, color, bold, italic, family, nowrap, lineheight,
-                    font_fn, on_commit) -> TextFrame:
+    def _open_frame(self, pno, rect, lines, styles, mode, fit_fn, on_commit, size) -> TextFrame:
         if size * self.zoom < 13:  # texte trop petit à l'écran : on zoome pour une saisie lisible
             self.set_zoom(min(4.0, 15.0 / max(size, 1.0)))
-        fr = TextFrame(self, pno, rect, text, size, color, bold, italic, family, nowrap, lineheight,
-                       font_fn, on_commit)
+        fr = TextFrame(self, pno, rect, lines, styles, mode, fit_fn, on_commit)
         fr.done.connect(lambda ok, f=fr: self._frame_done(f, ok))
         self.frame = fr
         self.hover = None
@@ -670,7 +775,7 @@ class Canvas(QWidget):
             return
         if ok:
             try:
-                fr.on_commit(fr.edit.toPlainText(), fitz.Rect(fr.r), fr.style())
+                fr.on_commit(fr.lines(), fr.styles, fitz.Rect(fr.r))
             except EditError as ex:  # la boîte reste ouverte, rien n'est perdu
                 self.error.emit(str(ex))
                 return
@@ -694,22 +799,25 @@ class Canvas(QWidget):
         return True
 
     def _edit_block(self, pno, block) -> None:
-        fam, bold, italic = style_of(block.font, block.flags)
-        pdf = self.pdf
+        if not block.horizontal:
+            self.message.emit("Texte orienté (vertical ou incliné) : édition non prise en charge.")
+            return
+        pdf, r0 = self.pdf, fitz.Rect(block.rect)
+        lines = [[(ch.c, ch.sid) for ch in line] for line in block.lines]
         fr = self._open_frame(
-            pno, pdf.initial_rect(pno, block), block.text, block.size, block.color, bold, italic, fam,
-            not block.paragraph, block.lineheight,
-            lambda b, i, t: pdf.font_for(pno, block, fam, b, i, t),
-            lambda t, r, st: pdf.replace_block(pno, block, t, r, **st))
-        fr.origin = (pno, fitz.Rect(block.rect))
+            pno, r0, lines, block.styles, "block", None,
+            lambda ls, sts, r: pdf.apply_block_edit(pno, block, ls, sts, (r.x0 - r0.x0, r.y0 - r0.y0)),
+            block.size)
+        fr.origin = (pno, r0)
 
     def _new_text(self, pno, rect) -> None:
-        fam = self.opt_family
+        st = CStyle("", 0, self.opt_size, tuple(self.opt_color), self.opt_bold, self.opt_italic, self.opt_family)
         pdf = self.pdf
         self._open_frame(
-            pno, rect, "", self.opt_size, self.opt_color, self.opt_bold, self.opt_italic, fam, False, None,
-            lambda b, i, t: pdf.font_for(pno, None, fam, b, i, t),
-            lambda t, r, st: pdf.add_text(pno, r, t, family=fam, **st))
+            pno, rect, [[]], [st], "box",
+            lambda ls, sts, r: pdf.box_fits(pno, ls, sts, r),
+            lambda ls, sts, r: pdf.add_rich_text(pno, r, ls, sts),
+            st.size)
 
     # ------------------------------------------------------------------ recherche
     def set_hits(self, hits: list) -> None:

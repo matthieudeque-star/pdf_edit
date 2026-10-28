@@ -153,37 +153,66 @@ def sanitize(text: str, font: "fitz.Font") -> str:
 OVERFLOW = "Le texte dépasse de la boîte : agrandissez-la (poignées) ou réduisez la taille."
 
 
-def text_fits(rect, text: str, font: "fitz.Font", size: float, lineheight: float | None = None,
-              nowrap: bool = False) -> bool:
-    """Vrai si `text` tient dans `rect`. nowrap : chaque ligne doit tenir sans retour à la ligne."""
-    r = fitz.Rect(rect) + (0, 0, 1, 1)
-    if r.is_empty or r.width < 2:
-        return False
-    if not text.strip():
-        return True
-    text = sanitize(text, font)
-    if nowrap and any(font.text_length(line, fontsize=size) > r.width for line in text.split("\n")):
-        return False
-    try:
-        tw = fitz.TextWriter(fitz.Rect(0, 0, r.x1 + 10, r.y1 + 10))
-        rest = tw.fill_textbox(r, text, font=font, fontsize=size, lineheight=lineheight)
-        return not rest
-    except Exception:
-        return False
-
-
 # --------------------------------------------------------------------------- données
+
+@dataclass(frozen=True)
+class CStyle:
+    """Style d'un caractère. `font` = nom de la police PDF d'origine ("" pour du texte ajouté)."""
+    font: str = ""
+    flags: int = 0
+    size: float = 12.0
+    color: tuple = (0.0, 0.0, 0.0)
+    bold: bool = False
+    italic: bool = False
+    family: str = "sans"
+
+    @property
+    def original(self) -> bool:
+        """Vrai si on peut réutiliser la police d'origine (style gras / italique inchangé)."""
+        return bool(self.font) and style_of(self.font, self.flags)[1:] == (self.bold, self.italic)
+
+
+@dataclass
+class Char:
+    c: str
+    x: float          # origine (ligne de base)
+    y: float
+    bbox: "fitz.Rect"
+    sid: int          # index du style dans TextBlock.styles
+
+    @property
+    def adv(self) -> float:
+        return self.bbox.x1 - self.x
+
 
 @dataclass
 class TextBlock:
     rect: "fitz.Rect"
-    text: str
-    font: str
-    size: float
-    color: tuple
-    flags: int
-    lineheight: float | None
-    paragraph: bool
+    lines: list        # list[list[Char]]
+    styles: list       # list[CStyle]
+    pitch: float       # interligne (pt)
+    horizontal: bool = True
+
+    @property
+    def text(self) -> str:
+        return "\n".join("".join(ch.c for ch in line) for line in self.lines)
+
+    @property
+    def main_style(self) -> CStyle:
+        counts: dict = {}
+        for line in self.lines:
+            for ch in line:
+                counts[ch.sid] = counts.get(ch.sid, 0) + 1
+        return self.styles[max(counts, key=counts.get)] if counts else CStyle()
+
+    @property
+    def size(self) -> float:
+        return self.main_style.size
+
+
+# extraction : ligatures développées (ﬁ -> f + i) pour pouvoir éditer chaque lettre
+_EXTRACT_FLAGS = getattr(fitz, "TEXTFLAGS_RAWDICT", getattr(fitz, "TEXTFLAGS_DICT", 0)) \
+    & ~getattr(fitz, "TEXT_PRESERVE_LIGATURES", 0)
 
 
 def _color_tuple(c: int) -> tuple:
@@ -191,27 +220,32 @@ def _color_tuple(c: int) -> tuple:
 
 
 def _build_block(b: dict) -> TextBlock | None:
-    lines = [l for l in b.get("lines", []) if any(s["text"].strip() for s in l["spans"])]
+    styles: list = []
+    index: dict = {}
+    lines = []
+    horizontal = True
+    for l in b.get("lines", []):
+        d = l.get("dir", (1, 0))
+        if abs(d[1]) > 1e-3 or d[0] <= 0:
+            horizontal = False
+        chars = []
+        for sp in l["spans"]:
+            fam, bold, italic = style_of(sp["font"], sp["flags"])
+            st = CStyle(sp["font"], sp["flags"], round(sp["size"], 2), _color_tuple(sp["color"]), bold, italic, fam)
+            if st not in index:
+                index[st] = len(styles)
+                styles.append(st)
+            for ch in sp.get("chars", []):
+                chars.append(Char(ch["c"], ch["origin"][0], ch["origin"][1], fitz.Rect(ch["bbox"]), index[st]))
+        if any(ch.c.strip() for ch in chars):
+            lines.append(chars)
     if not lines:
         return None
-    spans = [s for l in lines for s in l["spans"] if s["text"].strip()]
-    dom = max(spans, key=lambda s: len(s["text"]))
-    rect = fitz.Rect(b["bbox"])
-    texts = ["".join(s["text"] for s in l["spans"]).rstrip() for l in lines]
-
-    paragraph = False
-    lineheight = None
-    if len(lines) > 1:
-        rights = [fitz.Rect(l["bbox"]).x1 for l in lines[:-1]]
-        full = sum(1 for x in rights if rect.x1 - x <= 0.08 * rect.width + 2)
-        paragraph = full >= 0.7 * len(rights)
-        ys = [l["spans"][0]["origin"][1] for l in lines]
-        pitches = [b2 - a for a, b2 in zip(ys, ys[1:]) if b2 > a]
-        if pitches and dom["size"] > 0:
-            lineheight = statistics.median(pitches) / dom["size"]
-    text = " ".join(texts) if paragraph else "\n".join(texts)
-    return TextBlock(rect, text, dom["font"], dom["size"], _color_tuple(dom["color"]),
-                     dom["flags"], lineheight, paragraph)
+    ys = [line[0].y for line in lines]
+    pitches = [b2 - a for a, b2 in zip(ys, ys[1:]) if b2 - a > 1]
+    size = max((st.size for st in styles), default=12.0)
+    pitch = statistics.median(pitches) if pitches else size * 1.2
+    return TextBlock(fitz.Rect(b["bbox"]), lines, styles, pitch, horizontal)
 
 
 class History:
@@ -346,8 +380,7 @@ class PdfDoc:
     # ---- blocs de texte
     def text_blocks(self, pno: int) -> list[TextBlock]:
         if pno not in self._blocks:
-            flags = getattr(fitz, "TEXTFLAGS_DICT", 0) & ~getattr(fitz, "TEXT_PRESERVE_LIGATURES", 0)
-            d = self.doc[pno].get_text("dict", flags=flags)
+            d = self.doc[pno].get_text("rawdict", flags=_EXTRACT_FLAGS)
             blocks = [_build_block(b) for b in d["blocks"] if b.get("type") == 0]
             self._blocks[pno] = [b for b in blocks if b]
         return self._blocks[pno]
@@ -383,86 +416,233 @@ class PdfDoc:
             self._embedded[key] = choice
         return self._embedded[key]
 
-    def font_for(self, pno: int, block: TextBlock | None, family: str, bold: bool, italic: bool,
-                 text: str) -> FontChoice:
-        """Police d'origine si elle contient tous les caractères du texte et que le style
-        n'a pas changé ; sinon police système équivalente (Calibri, Arial, Times…)."""
-        hint = ""
-        if block is not None:
-            hint = block.font
-            if style_of(block.font, block.flags)[1:] == (bold, italic):
-                emb = self.embedded_font(pno, block.font)
-                if emb and emb.font.has_glyph(32) and has_glyphs(emb.font, text):
-                    return emb
-        return system_font(hint, family, bold, italic)
+    def display_font(self, pno: int, st: CStyle) -> FontChoice:
+        """Police à afficher pour un style (d'origine si possible)."""
+        if st.original:
+            emb = self.embedded_font(pno, st.font)
+            if emb:
+                return emb
+        return system_font(st.font, st.family, st.bold, st.italic)
+
+    def char_font(self, pno: int, st: CStyle, c: str) -> FontChoice:
+        """Police pour écrire le caractère c : d'origine si elle le contient, sinon équivalente."""
+        if st.original:
+            emb = self.embedded_font(pno, st.font)
+            if emb and emb.font.has_glyph(ord(c)):
+                return emb
+        return system_font(st.font, st.family, st.bold, st.italic)
+
+    def _glyph(self, pno: int, st: CStyle, c: str) -> tuple[FontChoice, str, float]:
+        """(police, texte réellement écrit, largeur) pour un caractère."""
+        fc = self.char_font(pno, st, c)
+        t = sanitize(c, fc.font)
+        return fc, t, fc.font.text_length(t, fontsize=st.size) if t else 0.0
+
+    def _width(self, pno: int, styles: list, chars) -> float:
+        return sum(self._glyph(pno, styles[sid], c)[2] for c, sid in chars)
+
+    def _write_chars(self, page, pno: int, styles: list, placed, flows) -> None:
+        """placed : [(x, y, c, sid)] à position fixe ; flows : [(x, y, [(c, sid)])] écrits à la suite."""
+        writers: dict = {}
+
+        def put(x, y, c, sid):
+            st = styles[sid]
+            fc, t, w = self._glyph(pno, st, c)
+            if t.strip():
+                tw = writers.setdefault(st.color, fitz.TextWriter(page.rect))
+                tw.append((x, y), t, font=fc.font, fontsize=st.size)
+            return x + w
+
+        for x, y, c, sid in placed:
+            put(x, y, c, sid)
+        for x, y, chars in flows:
+            for c, sid in chars:
+                x = put(x, y, c, sid)
+        for color, tw in writers.items():
+            tw.write_text(page, color=color)
+
+    @staticmethod
+    def _redact_rect(ch: Char, full: bool = False) -> "fitz.Rect":
+        b = ch.bbox
+        if full:
+            return fitz.Rect(b)
+        h = max(1.0, b.height)
+        w = b.width
+        # bande verticale autour de la ligne de base, rognée sur les côtés : n'attrape pas les voisins
+        return fitz.Rect(b.x0 + 0.15 * w, max(b.y0, ch.y - 0.75 * h), b.x1 - 0.15 * w, min(b.y1, ch.y + 0.2 * h))
+
+    def _page_chars(self, pno: int) -> dict:
+        found: dict = {}
+        d = self.doc[pno].get_text("rawdict", flags=_EXTRACT_FLAGS)
+        for b in d["blocks"]:
+            for l in b.get("lines", []):
+                for sp in l["spans"]:
+                    for ch in sp.get("chars", []):
+                        k = (ch["c"], round(ch["origin"][0]), round(ch["origin"][1]))
+                        found[k] = found.get(k, 0) + 1
+        return found
+
+    @staticmethod
+    def _present(found: dict, ch: Char) -> bool:
+        return any(found.get((ch.c, round(ch.x) + dx, round(ch.y) + dy), 0)
+                   for dx in (-1, 0, 1) for dy in (-1, 0, 1))
 
     # ---- édition
-    def _write(self, page, rect, text: str, choice: FontChoice, size: float, color, lineheight) -> None:
-        tw = fitz.TextWriter(page.rect)
-        tw.fill_textbox(fitz.Rect(rect) + (0, 0, 1, 1), sanitize(text, choice.font), font=choice.font,
-                        fontsize=size, lineheight=lineheight)
-        tw.write_text(page, color=color)
+    def apply_block_edit(self, pno: int, block: TextBlock, new_lines: list, styles: list,
+                         offset=(0.0, 0.0)) -> bool:
+        """Applique l'édition d'un bloc en ne touchant QUE les caractères modifiés.
 
-    def initial_rect(self, pno: int, block: TextBlock) -> "fitz.Rect":
-        """Boîte de départ pour éditer un bloc : celle d'origine, élargie pour que chaque
-        ligne tienne sur une ligne, et allongée juste assez pour tout le texte."""
-        fam, bold, italic = style_of(block.font, block.flags)
-        font = self.font_for(pno, block, fam, bold, italic, block.text).font
-        page_r = self.doc[pno].rect
-        r = fitz.Rect(block.rect)
-        if not block.paragraph:
-            need = max(font.text_length(sanitize(l, font), fontsize=block.size) for l in block.text.split("\n"))
-            r.x1 = max(r.x1, min(page_r.x1 - 2, r.x0 + need + 2))
-        for _ in range(80):
-            if text_fits(r, block.text, font, block.size, block.lineheight, not block.paragraph) \
-                    or r.y1 >= page_r.y1 - 2:
-                break
-            r.y1 = min(page_r.y1 - 2, r.y1 + block.size * 0.5)
-        return r
-
-    def replace_block(self, pno: int, block: TextBlock, new_text: str, rect=None, size: float | None = None,
-                      color=None, bold: bool | None = None, italic: bool | None = None) -> None:
-        """Remplace le texte d'un bloc dans la boîte `rect` (déplacée / redimensionnée par
-        l'utilisateur), avec taille, couleur, gras et italique éventuellement modifiés."""
+        new_lines : lignes de l'éditeur, chacune [(caractère, id de style)] ; les ids < len(block.styles)
+        sont ceux d'origine. Pour chaque ligne, le début et la fin communs sont laissés intacts ; seul
+        le milieu modifié est effacé puis réécrit (la fin de ligne est décalée si la largeur change).
+        offset : déplacement du bloc entier (tout est alors réécrit, positions relatives conservées).
+        Renvoie False si rien n'a changé."""
         self._require_upright(pno)
-        fam, b0, i0 = style_of(block.font, block.flags)
-        rect = fitz.Rect(rect) if rect is not None else fitz.Rect(block.rect)
-        size = size or block.size
-        color = tuple(color) if color is not None else block.color
-        bold = b0 if bold is None else bold
-        italic = i0 if italic is None else italic
-        unchanged = (new_text.strip() == block.text.strip() and abs(size - block.size) < 0.01
-                     and (bold, italic) == (b0, i0)
-                     and all(abs(a - b) < 0.004 for a, b in zip(color, block.color))
-                     and all(abs(a - b) < 0.5 for a, b in zip(rect, block.rect)))
-        if unchanged:
-            return
-        choice = self.font_for(pno, block, fam, bold, italic, new_text)
-        if new_text.strip() and not text_fits(rect, new_text, choice.font, size, block.lineheight,
-                                              not block.paragraph):
-            raise EditError(OVERFLOW)
+        if not block.horizontal:
+            raise EditError("Ce bloc contient du texte orienté (vertical ou incliné) : édition non prise en charge.")
+        dx, dy = offset
+        moved = abs(dx) > 0.01 or abs(dy) > 0.01
+        old = [[(ch.c, ch.sid) for ch in line] for line in block.lines]
+        if not moved and [list(l) for l in new_lines] == old:
+            return False
+
+        redact, keep, placed, flows = [], [], [], []
+        last_y = block.lines[-1][0].y
+        left = block.lines[0][0].x
+        for i in range(max(len(block.lines), len(new_lines))):
+            O = block.lines[i] if i < len(block.lines) else []
+            N = list(new_lines[i]) if i < len(new_lines) else []
+            k = 0
+            while k < min(len(O), len(N)) and (O[k].c, O[k].sid) == N[k]:
+                k += 1
+            m = 0
+            while m < min(len(O), len(N)) - k and (O[-1 - m].c, O[-1 - m].sid) == N[-1 - m]:
+                m += 1
+            P, X, T = O[:k], O[k:len(O) - m], O[len(O) - m:]
+            ins = N[k:len(N) - m]
+            if not moved and not X and not ins:
+                continue
+            if k < len(O):
+                sx, sy = O[k].x, O[k].y
+            elif k > 0:
+                sx, sy = O[k - 1].x + O[k - 1].adv, O[k - 1].y
+            elif O:
+                sx, sy = O[0].x, O[0].y
+            else:  # nouvelle ligne sous le bloc
+                sx, sy = left, last_y + block.pitch * (i - len(block.lines) + 1)
+            delta = (sx + self._width(pno, styles, ins)) - T[0].x if T else 0.0
+            shift_tail = bool(T) and (moved or abs(delta) > 0.05)
+            redact += X + (T if shift_tail else []) + (P if moved else [])
+            keep += ([] if moved else P) + ([] if shift_tail else T)
+            if moved:
+                placed += [(ch.x + dx, ch.y + dy, ch.c, ch.sid) for ch in P]
+            if ins:
+                flows.append((sx + dx, sy + dy, ins))
+            if shift_tail:
+                placed += [(ch.x + delta + dx, ch.y + dy, ch.c, ch.sid) for ch in T]
+        if not (redact or placed or flows):
+            return False
+
         page = self.doc[pno]
         self._checkpoint()
-        page.add_redact_annot(block.rect + (0.5, 0.5, -0.5, -0.5), fill=False, cross_out=False)
-        page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
-                              graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
-        if new_text.strip():
-            self._write(page, rect, new_text, choice, size, color, block.lineheight)
+        ink = [ch for ch in redact if ch.c.strip()]
+        for full in (False, True):  # 2e passe (zone complète) seulement pour ce qui a résisté
+            if not ink:
+                break
+            for ch in ink:
+                page.add_redact_annot(self._redact_rect(ch, full), fill=False, cross_out=False)
+            page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+                                  graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
+            found = self._page_chars(pno)
+            ink = [ch for ch in ink if self._present(found, ch)]
+        found = self._page_chars(pno)
+        for ch in keep:  # un voisin emporté par l'effacement est réécrit à l'identique
+            if ch.c.strip() and not self._present(found, ch):
+                placed.append((ch.x, ch.y, ch.c, ch.sid))
+        self._write_chars(page, pno, styles, placed, flows)
         self._touch(pno)
+        return True
 
-    def add_text(self, pno: int, rect, text: str, size: float = 12, color=(0, 0, 0),
-                 family: str = "sans", bold: bool = False, italic: bool = False) -> None:
-        """Ajoute du texte dans la boîte `rect` (coordonnées PDF), retour à la ligne automatique."""
-        self._require_upright(pno)
-        if not text.strip():
-            return
+    def layout_box(self, pno: int, paras: list, styles: list, rect):
+        """Met en page du texte riche dans une boîte (retour à la ligne aux espaces).
+        Renvoie ([(x, y, c, sid)], hauteur utilisée)."""
         rect = fitz.Rect(rect)
-        choice = self.font_for(pno, None, family, bold, italic, text)
-        if not text_fits(rect, text, choice.font, size):
+        out, top, last_size = [], rect.y0, 12.0
+
+        def words(para):
+            ws, w = [], []
+            for c, sid in para:
+                w.append((c, sid))
+                if c == " ":
+                    ws.append(w)
+                    w = []
+            if w:
+                ws.append(w)
+            return ws
+
+        for para in paras:
+            lines, cur, curw = [], [], 0.0
+            for w in words(para):
+                ww = self._width(pno, styles, w)
+                core_w = self._width(pno, styles, [x for x in w if x[0] != " "])
+                if cur and curw + core_w > rect.width:
+                    lines.append(cur)
+                    cur, curw = [], 0.0
+                if ww <= rect.width or not w:
+                    cur += w
+                    curw += ww
+                    continue
+                for c, sid in w:  # mot plus large que la boîte : coupé
+                    cw = self._width(pno, styles, [(c, sid)])
+                    if cur and curw + cw > rect.width:
+                        lines.append(cur)
+                        cur, curw = [], 0.0
+                    cur.append((c, sid))
+                    curw += cw
+            lines.append(cur)
+            for line in lines:
+                sizes = [styles[sid].size for _, sid in line] or [last_size]
+                last_size = sizes[-1]
+                asc = max([self._glyph(pno, styles[sid], c)[0].font.ascender * styles[sid].size
+                           for c, sid in line] or [0.9 * last_size])
+                base = top + asc
+                x = rect.x0
+                for c, sid in line:
+                    out.append((x, base, c, sid))
+                    x += self._width(pno, styles, [(c, sid)])
+                top += 1.2 * max(sizes)
+        return out, top - rect.y0
+
+    def box_fits(self, pno: int, paras: list, styles: list, rect) -> bool:
+        if not any(c.strip() for para in paras for c, _ in para):
+            return True
+        return self.layout_box(pno, paras, styles, rect)[1] <= fitz.Rect(rect).height + 1
+
+    def add_rich_text(self, pno: int, rect, paras: list, styles: list) -> None:
+        """Ajoute du texte riche (style par caractère) dans la boîte `rect`."""
+        self._require_upright(pno)
+        if not any(c.strip() for para in paras for c, _ in para):
+            return
+        placed, h = self.layout_box(pno, paras, styles, rect)
+        if h > fitz.Rect(rect).height + 1:
             raise EditError(OVERFLOW)
         self._checkpoint()
-        self._write(self.doc[pno], rect, text, choice, size, color, None)
+        self._write_chars(self.doc[pno], pno, styles, placed, [])
         self._touch(pno)
+
+    # ---- raccourcis (texte brut)
+    def add_text(self, pno: int, rect, text: str, size: float = 12, color=(0, 0, 0),
+                 family: str = "sans", bold: bool = False, italic: bool = False) -> None:
+        st = [CStyle("", 0, size, tuple(color), bold, italic, family)]
+        self.add_rich_text(pno, rect, [[(c, 0) for c in line] for line in text.split("\n")], st)
+
+    def replace_text(self, pno: int, block: TextBlock, new_text: str, offset=(0.0, 0.0)) -> bool:
+        """Remplace le texte d'un bloc ; chaque caractère garde le style de celui qu'il remplace."""
+        lines = []
+        for i, line in enumerate(new_text.split("\n")):
+            o = block.lines[min(i, len(block.lines) - 1)]
+            lines.append([(c, o[min(j, len(o) - 1)].sid) for j, c in enumerate(line)])
+        return self.apply_block_edit(pno, block, lines, list(block.styles), offset)
 
     def highlight(self, pno: int, rect, color=(1, 0.92, 0.2)) -> bool:
         page = self.doc[pno]

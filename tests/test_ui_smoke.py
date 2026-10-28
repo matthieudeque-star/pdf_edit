@@ -29,7 +29,7 @@ def test_open_render_and_edit(tmp_path):
     assert len(win.canvas.cache) >= 1
 
     block = win.pdf.block_at(0, (80, 95))
-    win.pdf.replace_block(0, block, "Modifié")
+    win.pdf.replace_text(0, block, "Modifié")
     win.on_edited()
     win.canvas.grab()
     assert "Modifié" in win.pdf.doc[0].get_text()
@@ -40,10 +40,16 @@ def test_open_render_and_edit(tmp_path):
     win.canvas._edit_block(1, block)
     fr = win.canvas.frame
     assert fr is not None and fr.bar.isVisible()
-    fr.r = fr.r + (0, 200, 100, 200)
-    fr.edit.setPlainText("Déplacé")
+    # sélection du mot "Bonjour" puis gras : seul ce mot change de style
+    cur = fr.edit.textCursor()
+    cur.setPosition(7)
+    cur.setPosition(14, cur.MoveMode.KeepAnchor)
+    fr.edit.setTextCursor(cur)
+    fr.restyle(bold=True)
+    sids = [sid for _, sid in fr.lines()[0]]
+    assert len(set(sids[7:14])) == 1 and sids[7] != sids[0]
     assert win.canvas.close_editor(True) and win.canvas.frame is None
-    assert "Déplacé" in win.pdf.doc[1].get_text()
+    assert "Page 2 Bonjour" in win.pdf.doc[1].get_text()
 
     win.canvas.set_zoom(2.0)
     win.on_undo()
