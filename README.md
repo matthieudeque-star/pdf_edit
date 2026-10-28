@@ -6,7 +6,7 @@
 
 Prérequis : Python 3.10 ou plus récent.
 
-- **Windows** : double-clic sur `lancer.bat` (crée un environnement, installe les dépendances la première fois, puis démarre l'appli).
+- **Windows** : double-clic sur `lancer.bat`. Au premier lancement, il demande l'identifiant et le mot de passe du proxy (non enregistrés), installe les dépendances via le proxy, puis démarre l'appli. Les lancements suivants sont directs. Pour forcer une réinstallation, supprimez le dossier `.venv`.
 - **Autres / manuel** :
   ```bash
   pip install -r requirements.txt
