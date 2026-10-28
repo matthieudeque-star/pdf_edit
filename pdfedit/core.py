@@ -16,8 +16,10 @@ except ImportError:  # anciennes versions de PyMuPDF
     import fitz  # type: ignore
 
 # --------------------------------------------------------------------------- polices
+# Toutes les insertions passent par TextWriter avec une vraie police (Unicode complet) :
+# apostrophes typographiques, guillemets, tirets, espaces insécables, œ, € … sont gérés.
 
-BASE14 = {
+BASE14 = {  # polices intégrées à PyMuPDF (dernier recours)
     ("sans", False, False): "helv", ("sans", True, False): "hebo",
     ("sans", False, True): "heit", ("sans", True, True): "hebi",
     ("serif", False, False): "tiro", ("serif", True, False): "tibo",
@@ -26,16 +28,39 @@ BASE14 = {
     ("mono", False, True): "coit", ("mono", True, True): "cobi",
 }
 
-# famille normalisée -> (normal, gras, italique, gras-italique)
+# famille normalisée -> fichiers (normal, gras, italique, gras-italique)
 SYSTEM_FONTS = {
     "arial": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+    "helvetica": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
     "calibri": ("calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"),
+    "cambria": ("cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"),
     "timesnewroman": ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
+    "times": ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
     "verdana": ("verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"),
     "georgia": ("georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"),
     "couriernew": ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
+    "courier": ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
     "segoeui": ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"),
     "tahoma": ("tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"),
+    "trebuchet": ("trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"),
+    "garamond": ("GARA.TTF", "GARABD.TTF", "GARAIT.TTF", "GARABD.TTF"),
+    "centurygothic": ("GOTHIC.TTF", "GOTHICB.TTF", "GOTHICI.TTF", "GOTHICBI.TTF"),
+    "dejavusans": ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"),
+}
+DISPLAY = {"arial": "Arial", "helvetica": "Arial", "calibri": "Calibri", "cambria": "Cambria",
+           "timesnewroman": "Times New Roman", "times": "Times New Roman", "verdana": "Verdana",
+           "georgia": "Georgia", "couriernew": "Courier New", "courier": "Courier New",
+           "segoeui": "Segoe UI", "tahoma": "Tahoma", "trebuchet": "Trebuchet MS",
+           "garamond": "Garamond", "centurygothic": "Century Gothic", "dejavusans": "DejaVu Sans"}
+GENERIC = {"sans": ("arial", "dejavusans"), "serif": ("timesnewroman",), "mono": ("couriernew",)}
+
+# remplacements si la police n'a pas le caractère
+SUBSTITUTES = {
+    "\u202f": "\u00a0", "\u2009": " ", "\u2007": " ", "\u200b": "", "\u00ad": "",
+    "\u2019": "'", "\u2018": "'", "\u201a": ",", "\u201c": '"', "\u201d": '"', "\u201e": '"',
+    "\u00ab": '"', "\u00bb": '"', "\u2026": "...", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "\u2022": "-", "\u0153": "oe", "\u0152": "OE", "\u20ac": "EUR", "\ufb00": "ff", "\ufb01": "fi",
+    "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\u00a0": " ",
 }
 
 
@@ -43,23 +68,28 @@ def _font_dirs() -> list[str]:
     dirs = []
     if os.name == "nt":
         dirs.append(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
     dirs += ["/Library/Fonts", "/System/Library/Fonts/Supplemental",
-             "/usr/share/fonts/truetype/msttcorefonts"]
+             "/usr/share/fonts/truetype/msttcorefonts", "/usr/share/fonts/truetype/dejavu"]
     return [d for d in dirs if os.path.isdir(d)]
 
 
+@functools.lru_cache(maxsize=256)
 def _find_font_file(filename: str) -> str | None:
     for d in _font_dirs():
-        p = os.path.join(d, filename)
-        if os.path.isfile(p):
-            return p
+        for name in (filename, filename.lower(), filename.upper()):
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
     return None
 
 
 def style_of(font_name: str, flags: int) -> tuple[str, bool, bool]:
     """Déduit (famille, gras, italique) d'une police PDF."""
     n = font_name.split("+")[-1].lower()
-    bold = bool(flags & 16) or any(k in n for k in ("bold", "black", "heavy"))
+    bold = bool(flags & 16) or any(k in n for k in ("bold", "black", "heavy", "semibold", "demi"))
     italic = bool(flags & 2) or any(k in n for k in ("italic", "oblique"))
     if flags & 8 or any(k in n for k in ("courier", "mono", "consolas")):
         fam = "mono"
@@ -70,55 +100,76 @@ def style_of(font_name: str, flags: int) -> tuple[str, bool, bool]:
     return fam, bold, italic
 
 
-def resolve_font(font_name: str, flags: int) -> tuple[str, str | None]:
-    """Retourne (nom, fichier_ttf|None). Police système proche si trouvée, sinon base-14."""
-    fam, bold, italic = style_of(font_name, flags)
-    norm = "".join(ch for ch in font_name.split("+")[-1].lower() if ch.isalnum())
-    for key, files in SYSTEM_FONTS.items():
-        if norm.startswith(key):
-            path = _find_font_file(files[(1 if bold else 0) + (2 if italic else 0)])
-            if path:
-                return f"X{key}{int(bold)}{int(italic)}", path
-    return BASE14[(fam, bold, italic)], None
+def _norm(name: str) -> str:
+    return "".join(ch for ch in name.split("+")[-1].lower() if ch.isalnum())
 
 
-@functools.lru_cache(maxsize=32)
-def _font(fontname: str, fontfile: str | None):
-    try:
-        return fitz.Font(fontfile=fontfile) if fontfile else fitz.Font(fontname)
-    except Exception:
-        return None
+@dataclass
+class FontChoice:
+    font: "fitz.Font"
+    key: str               # identifiant unique (cache)
+    label: str             # nom affiché à l'utilisateur
+    file: str | None = None
+    buffer: bytes | None = None
+    original: bool = False  # police intégrée au PDF d'origine
 
 
-def _sanitize(text: str, fontname: str, fontfile: str | None) -> str:
-    """Remplace par « ? » les caractères que la police ne sait pas dessiner."""
-    font = _font(fontname, fontfile)
-    if font is None:
-        return text
-    return "".join(c if (c in "\n \t" or font.has_glyph(ord(c))) else "?" for c in text)
+@functools.lru_cache(maxsize=64)
+def system_font(hint: str, family: str, bold: bool, italic: bool) -> FontChoice:
+    """Police système la plus proche de `hint` (nom de police PDF), sinon générique."""
+    idx = (1 if bold else 0) + (2 if italic else 0)
+    norm = _norm(hint)
+    keys = [k for k in SYSTEM_FONTS if norm.startswith(k)] + list(GENERIC.get(family, ("arial",)))
+    for k in keys:
+        path = _find_font_file(SYSTEM_FONTS[k][idx])
+        if path:
+            try:
+                label = DISPLAY.get(k, k) + (" gras" if bold else "") + (" italique" if italic else "")
+                return FontChoice(fitz.Font(fontfile=path), path, label, file=path)
+            except Exception:
+                continue
+    name = BASE14[(family, bold, italic)]
+    return FontChoice(fitz.Font(name), name, {"sans": "Helvetica", "serif": "Times", "mono": "Courier"}[family])
+
+
+def has_glyphs(font: "fitz.Font", text: str) -> bool:
+    return all(c in "\n\t" or font.has_glyph(ord(c)) for c in text)
+
+
+def sanitize(text: str, font: "fitz.Font") -> str:
+    """Remplace les caractères absents de la police (équivalent proche, sinon « ? »)."""
+    out = []
+    for c in text:
+        if c in "\n\t" or font.has_glyph(ord(c)):
+            out.append(c)
+            continue
+        sub = SUBSTITUTES.get(c)
+        if sub == "\u00a0" and not font.has_glyph(0xA0):
+            sub = " "
+        out.append(sub if sub is not None else "?")
+    return "".join(out)
 
 
 OVERFLOW = "Le texte dépasse de la boîte : agrandissez-la (poignées) ou réduisez la taille."
 
 
-def text_fits(rect, text: str, fontname: str, fontfile: str | None, size: float,
-              lineheight: float | None = None) -> bool:
-    """Vrai si `text` tient dans `rect` (test sur une page jetable, rien n'est modifié)."""
-    r = fitz.Rect(rect)
+def text_fits(rect, text: str, font: "fitz.Font", size: float, lineheight: float | None = None,
+              nowrap: bool = False) -> bool:
+    """Vrai si `text` tient dans `rect`. nowrap : chaque ligne doit tenir sans retour à la ligne."""
+    r = fitz.Rect(rect) + (0, 0, 1, 1)
     if r.is_empty or r.width < 2:
         return False
     if not text.strip():
         return True
-    tmp = fitz.open()
+    text = sanitize(text, font)
+    if nowrap and any(font.text_length(line, fontsize=size) > r.width for line in text.split("\n")):
+        return False
     try:
-        page = tmp.new_page(width=max(r.x1 + 10, 50), height=max(r.y1 + 10, 50))
-        rc = page.insert_textbox(r + (0, 0, 1, 1), _sanitize(text, fontname, fontfile), fontsize=size,
-                                 fontname=fontname, fontfile=fontfile, lineheight=lineheight)
-        return rc >= 0
+        tw = fitz.TextWriter(fitz.Rect(0, 0, r.x1 + 10, r.y1 + 10))
+        rest = tw.fill_textbox(r, text, font=font, fontsize=size, lineheight=lineheight)
+        return not rest
     except Exception:
         return False
-    finally:
-        tmp.close()
 
 
 # --------------------------------------------------------------------------- données
@@ -203,6 +254,7 @@ class PdfDoc:
     history: History = field(default_factory=History)
     changed: set | None = field(default_factory=set)  # pages modifiées ; None = tout
     _blocks: dict = field(default_factory=dict)
+    _embedded: dict = field(default_factory=dict)
 
     # ---- ouverture / sauvegarde
     @classmethod
@@ -254,6 +306,7 @@ class PdfDoc:
         return c
 
     def _restore(self, data: bytes) -> None:
+        self._embedded.clear()
         self.doc.close()
         self.doc = fitz.open(stream=data, filetype="pdf")
         self.dirty = True
@@ -293,7 +346,8 @@ class PdfDoc:
     # ---- blocs de texte
     def text_blocks(self, pno: int) -> list[TextBlock]:
         if pno not in self._blocks:
-            d = self.doc[pno].get_text("dict")
+            flags = getattr(fitz, "TEXTFLAGS_DICT", 0) & ~getattr(fitz, "TEXT_PRESERVE_LIGATURES", 0)
+            d = self.doc[pno].get_text("dict", flags=flags)
             blocks = [_build_block(b) for b in d["blocks"] if b.get("type") == 0]
             self._blocks[pno] = [b for b in blocks if b]
         return self._blocks[pno]
@@ -307,67 +361,107 @@ class PdfDoc:
         if self.doc[pno].rotation:
             raise EditError("Remettez d'abord la page à 0° (bouton Pivoter) pour y éditer du texte ou des images.")
 
-    # ---- édition
-    def _insert_text(self, page, rect, text, fontname, fontfile, size, color, lineheight) -> None:
-        text = _sanitize(text, fontname, fontfile)
-        rc = page.insert_textbox(fitz.Rect(rect) + (0, 0, 1, 1), text, fontsize=size, fontname=fontname,
-                                 fontfile=fontfile, color=color, lineheight=lineheight)
-        if rc < 0:
-            raise EditError(OVERFLOW)
+    # ---- polices
+    def embedded_font(self, pno: int, font_name: str) -> FontChoice | None:
+        """Police intégrée au PDF (souvent un sous-ensemble : seuls les caractères utilisés)."""
+        key = (pno, font_name)
+        if key not in self._embedded:
+            choice = None
+            target = font_name.split("+")[-1]
+            try:
+                for f in self.doc[pno].get_fonts():
+                    xref, ext, basefont = f[0], f[1], f[3]
+                    if ext == "n/a" or basefont.split("+")[-1] != target:
+                        continue
+                    buf = self.doc.extract_font(xref)[3]
+                    if buf:
+                        choice = FontChoice(fitz.Font(fontbuffer=buf), f"emb:{xref}:{len(buf)}",
+                                            f"{target} (d'origine)", buffer=buf, original=True)
+                        break
+            except Exception:
+                choice = None
+            self._embedded[key] = choice
+        return self._embedded[key]
 
-    def block_font(self, block: TextBlock) -> tuple[str, str | None]:
-        return resolve_font(block.font, block.flags)
+    def font_for(self, pno: int, block: TextBlock | None, family: str, bold: bool, italic: bool,
+                 text: str) -> FontChoice:
+        """Police d'origine si elle contient tous les caractères du texte et que le style
+        n'a pas changé ; sinon police système équivalente (Calibri, Arial, Times…)."""
+        hint = ""
+        if block is not None:
+            hint = block.font
+            if style_of(block.font, block.flags)[1:] == (bold, italic):
+                emb = self.embedded_font(pno, block.font)
+                if emb and emb.font.has_glyph(32) and has_glyphs(emb.font, text):
+                    return emb
+        return system_font(hint, family, bold, italic)
+
+    # ---- édition
+    def _write(self, page, rect, text: str, choice: FontChoice, size: float, color, lineheight) -> None:
+        tw = fitz.TextWriter(page.rect)
+        tw.fill_textbox(fitz.Rect(rect) + (0, 0, 1, 1), sanitize(text, choice.font), font=choice.font,
+                        fontsize=size, lineheight=lineheight)
+        tw.write_text(page, color=color)
 
     def initial_rect(self, pno: int, block: TextBlock) -> "fitz.Rect":
-        """Boîte de départ pour éditer un bloc : celle d'origine, agrandie juste assez
-        pour que le texte actuel tienne avec la police de remplacement."""
-        fontname, fontfile = self.block_font(block)
+        """Boîte de départ pour éditer un bloc : celle d'origine, élargie pour que chaque
+        ligne tienne sur une ligne, et allongée juste assez pour tout le texte."""
+        fam, bold, italic = style_of(block.font, block.flags)
+        font = self.font_for(pno, block, fam, bold, italic, block.text).font
         page_r = self.doc[pno].rect
         r = fitz.Rect(block.rect)
-        if not block.paragraph:  # étiquette / ligne isolée : on préfère élargir que passer à la ligne
-            for _ in range(10):
-                if text_fits(r, block.text, fontname, fontfile, block.size, block.lineheight) or r.x1 >= page_r.x1 - 4:
-                    break
-                r.x1 = min(page_r.x1 - 4, r.x1 + max(4.0, block.rect.width * 0.03))
-        for _ in range(60):
-            if text_fits(r, block.text, fontname, fontfile, block.size, block.lineheight) or r.y1 >= page_r.y1 - 2:
+        if not block.paragraph:
+            need = max(font.text_length(sanitize(l, font), fontsize=block.size) for l in block.text.split("\n"))
+            r.x1 = max(r.x1, min(page_r.x1 - 2, r.x0 + need + 2))
+        for _ in range(80):
+            if text_fits(r, block.text, font, block.size, block.lineheight, not block.paragraph) \
+                    or r.y1 >= page_r.y1 - 2:
                 break
             r.y1 = min(page_r.y1 - 2, r.y1 + block.size * 0.5)
         return r
 
-    def replace_block(self, pno: int, block: TextBlock, new_text: str, rect=None, size: float | None = None) -> None:
-        """Remplace le texte d'un bloc, dans la boîte `rect` (déplacée / redimensionnée par
-        l'utilisateur, par défaut celle d'origine), en gardant police et couleur."""
+    def replace_block(self, pno: int, block: TextBlock, new_text: str, rect=None, size: float | None = None,
+                      color=None, bold: bool | None = None, italic: bool | None = None) -> None:
+        """Remplace le texte d'un bloc dans la boîte `rect` (déplacée / redimensionnée par
+        l'utilisateur), avec taille, couleur, gras et italique éventuellement modifiés."""
         self._require_upright(pno)
+        fam, b0, i0 = style_of(block.font, block.flags)
         rect = fitz.Rect(rect) if rect is not None else fitz.Rect(block.rect)
         size = size or block.size
-        if (new_text.strip() == block.text.strip() and abs(size - block.size) < 0.01
-                and all(abs(a - b) < 0.5 for a, b in zip(rect, block.rect))):
+        color = tuple(color) if color is not None else block.color
+        bold = b0 if bold is None else bold
+        italic = i0 if italic is None else italic
+        unchanged = (new_text.strip() == block.text.strip() and abs(size - block.size) < 0.01
+                     and (bold, italic) == (b0, i0)
+                     and all(abs(a - b) < 0.004 for a, b in zip(color, block.color))
+                     and all(abs(a - b) < 0.5 for a, b in zip(rect, block.rect)))
+        if unchanged:
             return
-        page = self.doc[pno]
-        fontname, fontfile = self.block_font(block)
-        if new_text.strip() and not text_fits(rect, new_text, fontname, fontfile, size, block.lineheight):
+        choice = self.font_for(pno, block, fam, bold, italic, new_text)
+        if new_text.strip() and not text_fits(rect, new_text, choice.font, size, block.lineheight,
+                                              not block.paragraph):
             raise EditError(OVERFLOW)
+        page = self.doc[pno]
         self._checkpoint()
         page.add_redact_annot(block.rect + (0.5, 0.5, -0.5, -0.5), fill=False, cross_out=False)
         page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
                               graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
         if new_text.strip():
-            self._insert_text(page, rect, new_text, fontname, fontfile, size, block.color, block.lineheight)
+            self._write(page, rect, new_text, choice, size, color, block.lineheight)
         self._touch(pno)
 
     def add_text(self, pno: int, rect, text: str, size: float = 12, color=(0, 0, 0),
                  family: str = "sans", bold: bool = False, italic: bool = False) -> None:
-        """Ajoute du texte dans la boîte `rect` (coordonnées PDF)."""
+        """Ajoute du texte dans la boîte `rect` (coordonnées PDF), retour à la ligne automatique."""
         self._require_upright(pno)
         if not text.strip():
             return
         rect = fitz.Rect(rect)
-        fontname = BASE14[(family, bold, italic)]
-        if not text_fits(rect, text, fontname, None, size):
+        choice = self.font_for(pno, None, family, bold, italic, text)
+        if not text_fits(rect, text, choice.font, size):
             raise EditError(OVERFLOW)
         self._checkpoint()
-        self._insert_text(self.doc[pno], rect, text, fontname, None, size, color, None)
+        self._write(self.doc[pno], rect, text, choice, size, color, None)
         self._touch(pno)
 
     def highlight(self, pno: int, rect, color=(1, 0.92, 0.2)) -> bool:

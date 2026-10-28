@@ -2,7 +2,7 @@ import pytest
 
 fitz = pytest.importorskip("pymupdf", reason="PyMuPDF requis")
 
-from pdfedit.core import EditError, PdfDoc, resolve_font, text_fits  # noqa: E402
+from pdfedit.core import EditError, PdfDoc, sanitize, system_font, text_fits  # noqa: E402
 
 
 @pytest.fixture
@@ -94,9 +94,8 @@ def test_save_roundtrip_same_path(pdf_path):
 def test_search_and_fonts(pdf_path):
     pdf = PdfDoc.open(pdf_path)
     assert [p for p, _ in pdf.search("Page deux")] == [1]
-    assert resolve_font("Helvetica", 0)[0] == "helv"
-    assert resolve_font("TimesNewRomanPS-BoldMT", 16)[0] in ("tibo", "Xtimesnewroman10")
-    assert resolve_font("Courier", 8)[0] == "cour"
+    for fam in ("sans", "serif", "mono"):
+        assert system_font("", fam, True, False).font.has_glyph(ord("A"))
 
 
 def test_box_is_strict_no_auto_grow(pdf_path):
@@ -124,11 +123,51 @@ def test_initial_rect_fits_text(pdf_path):
     pdf = PdfDoc.open(pdf_path)
     b = pdf.block_at(0, (80, 95))
     r = pdf.initial_rect(0, b)
-    name, file = pdf.block_font(b)
-    assert r.contains(b.rect) and text_fits(r, b.text, name, file, b.size, b.lineheight)
+    font = pdf.font_for(0, b, "sans", False, False, b.text).font
+    assert r.contains(b.rect) and text_fits(r, b.text, font, b.size, b.lineheight, True)
 
 
 def test_add_text_overflow(pdf_path):
     pdf = PdfDoc.open(pdf_path)
     with pytest.raises(EditError):
         pdf.add_text(0, fitz.Rect(72, 500, 120, 515), "Beaucoup trop de texte pour cette boite", 12)
+
+
+def test_punctuation_and_apostrophes(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    txt = "L’école « test » – déjà… œuvre 20 € !"
+    big = fitz.Rect(b.rect.x0, b.rect.y0, b.rect.x0 + 450, b.rect.y0 + 30)
+    pdf.replace_block(0, b, txt, big)
+    got = pdf.doc[0].get_text()
+    for piece in ("L’école", "« test »", "œuvre", "20 €"):
+        assert piece in got
+    assert "?" not in got
+
+
+def test_sanitize_substitutes_missing_chars():
+    font = fitz.Font("helv")
+    assert "?" not in sanitize("a b", font)
+
+
+def test_single_line_never_wraps(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    longer = "Bonjour le monde entier, ceci reste sur une seule ligne"
+    font = pdf.font_for(0, b, "sans", False, False, longer).font
+    assert not text_fits(b.rect, longer, font, b.size, None, nowrap=True)  # trop étroit : refusé
+    wide = fitz.Rect(b.rect.x0, b.rect.y0, b.rect.x0 + 480, b.rect.y1 + 2)
+    pdf.replace_block(0, b, longer, wide)
+    lines = [l for l in pdf.doc[0].get_text().splitlines() if "Bonjour" in l]
+    assert lines == [longer]
+
+
+def test_bold_and_color(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    r = pdf.initial_rect(0, b) + (0, 0, 40, 0)
+    pdf.replace_block(0, b, b.text, r, bold=True, color=(1, 0, 0))
+    nb = pdf.block_at(0, (80, 95))
+    assert nb is not None
+    assert nb.flags & 16 or "bold" in nb.font.lower() or nb.font.lower().endswith("bd")
+    assert nb.color[0] > 0.9 and nb.color[1] < 0.1
