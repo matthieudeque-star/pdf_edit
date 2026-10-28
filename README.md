@@ -17,8 +17,8 @@ Prérequis : Python 3.10 ou plus récent.
 
 | Outil | Raccourci | Ce que ça fait |
 |---|---|---|
-| Éditer le texte | Ctrl+1 | Cliquer un bloc de texte → modifier → clic ailleurs ou Ctrl+Entrée pour valider (Échap annule). Police, taille et couleur d'origine conservées. |
-| Ajouter du texte | Ctrl+2 | Clic sur la page ; police / taille / gras / italique / couleur dans la barre d'options. |
+| Éditer le texte | Ctrl+1 | Les blocs de texte sont entourés en pointillés. Cliquer un bloc ouvre une boîte d'écriture : poignées blanches = redimensionner, bord ou « ✥ Déplacer » = déplacer, taille réglable dans la barre. ✓ / Ctrl+Entrée / clic ailleurs = valider, Échap = annuler. Police et couleur d'origine conservées. |
+| Ajouter du texte | Ctrl+2 | Clic (boîte d'une ligne) ou glisser (boîte sur mesure), puis taper. Même boîte redimensionnable / déplaçable. Police / taille / gras / italique / couleur dans la barre d'options. |
 | Surligner | Ctrl+3 | Glisser sur le texte. |
 | Rectangle | Ctrl+4 | Glisser pour dessiner. |
 | Gomme | Ctrl+5 | Glisser : le texte sous la zone est réellement supprimé. |
@@ -38,7 +38,8 @@ Un PDF ne contient pas de paragraphes, seulement des caractères positionnés : 
 
 - Le texte modifié est réinséré avec la police d'origine si une police système équivalente est trouvée (Arial, Calibri, Times New Roman, Verdana, Georgia, Courier New, Segoe UI, Tahoma), sinon avec Helvetica / Times / Courier. Le rendu peut donc différer légèrement de l'original.
 - Les caractères absents de la police de remplacement s'affichent « ? ».
-- Les paragraphes sont reflués dans leur bloc ; si le texte est plus long, il est réduit jusqu'à 15 % puis le bloc s'étend vers le bas (il peut alors chevaucher le contenu dessous).
+- Le texte est reflué dans la boîte, qui n'est jamais agrandie automatiquement : si le texte déborde, la boîte passe au rouge et la validation est refusée tant qu'on ne l'a pas agrandie (ou réduit la taille). Une boîte agrandie peut chevaucher le contenu voisin.
+- Pendant la saisie, un texte trop petit à l'écran déclenche un zoom automatique, et un texte de couleur claire est affiché en foncé (sa vraie couleur est conservée dans le PDF).
 - PDF scannés (images) : pas d'OCR, utiliser « Ajouter du texte » ou la gomme.
 - Texte, ajout de texte et images sur une page pivotée : refusé (remettre la page à 0°).
 - Colonnes et tableaux complexes : chaque cellule/colonne est un bloc distinct.

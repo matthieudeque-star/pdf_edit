@@ -5,6 +5,7 @@ modification prend d'abord un instantané pour l'annuler/rétablir.
 """
 from __future__ import annotations
 
+import functools
 import os
 import statistics
 from dataclasses import dataclass, field
@@ -81,13 +82,43 @@ def resolve_font(font_name: str, flags: int) -> tuple[str, str | None]:
     return BASE14[(fam, bold, italic)], None
 
 
+@functools.lru_cache(maxsize=32)
+def _font(fontname: str, fontfile: str | None):
+    try:
+        return fitz.Font(fontfile=fontfile) if fontfile else fitz.Font(fontname)
+    except Exception:
+        return None
+
+
 def _sanitize(text: str, fontname: str, fontfile: str | None) -> str:
     """Remplace par « ? » les caractères que la police ne sait pas dessiner."""
-    try:
-        font = fitz.Font(fontfile=fontfile) if fontfile else fitz.Font(fontname)
-    except Exception:
+    font = _font(fontname, fontfile)
+    if font is None:
         return text
     return "".join(c if (c in "\n \t" or font.has_glyph(ord(c))) else "?" for c in text)
+
+
+OVERFLOW = "Le texte dépasse de la boîte : agrandissez-la (poignées) ou réduisez la taille."
+
+
+def text_fits(rect, text: str, fontname: str, fontfile: str | None, size: float,
+              lineheight: float | None = None) -> bool:
+    """Vrai si `text` tient dans `rect` (test sur une page jetable, rien n'est modifié)."""
+    r = fitz.Rect(rect)
+    if r.is_empty or r.width < 2:
+        return False
+    if not text.strip():
+        return True
+    tmp = fitz.open()
+    try:
+        page = tmp.new_page(width=max(r.x1 + 10, 50), height=max(r.y1 + 10, 50))
+        rc = page.insert_textbox(r + (0, 0, 1, 1), _sanitize(text, fontname, fontfile), fontsize=size,
+                                 fontname=fontname, fontfile=fontfile, lineheight=lineheight)
+        return rc >= 0
+    except Exception:
+        return False
+    finally:
+        tmp.close()
 
 
 # --------------------------------------------------------------------------- données
@@ -279,42 +310,64 @@ class PdfDoc:
     # ---- édition
     def _insert_text(self, page, rect, text, fontname, fontfile, size, color, lineheight) -> None:
         text = _sanitize(text, fontname, fontfile)
-        bottom = fitz.Rect(rect.x0, rect.y0, rect.x1 + 2, max(rect.y1, page.rect.y1 - 18))
-        attempts = [(rect + (0, 0, 2, 2), size * k) for k in (1.0, 0.95, 0.9, 0.85)] + [(bottom, size)]
-        for r, s in attempts:
-            rc = page.insert_textbox(r, text, fontsize=s, fontname=fontname, fontfile=fontfile,
-                                     color=color, lineheight=lineheight)
-            if rc >= 0:
-                return
-        raise EditError("Le texte ne tient pas dans la zone disponible (mot trop large ?).")
+        rc = page.insert_textbox(fitz.Rect(rect) + (0, 0, 1, 1), text, fontsize=size, fontname=fontname,
+                                 fontfile=fontfile, color=color, lineheight=lineheight)
+        if rc < 0:
+            raise EditError(OVERFLOW)
 
-    def replace_block(self, pno: int, block: TextBlock, new_text: str) -> None:
-        """Remplace le texte d'un bloc en gardant police (ou équivalent), taille et couleur."""
+    def block_font(self, block: TextBlock) -> tuple[str, str | None]:
+        return resolve_font(block.font, block.flags)
+
+    def initial_rect(self, pno: int, block: TextBlock) -> "fitz.Rect":
+        """Boîte de départ pour éditer un bloc : celle d'origine, agrandie juste assez
+        pour que le texte actuel tienne avec la police de remplacement."""
+        fontname, fontfile = self.block_font(block)
+        page_r = self.doc[pno].rect
+        r = fitz.Rect(block.rect)
+        if not block.paragraph:  # étiquette / ligne isolée : on préfère élargir que passer à la ligne
+            for _ in range(10):
+                if text_fits(r, block.text, fontname, fontfile, block.size, block.lineheight) or r.x1 >= page_r.x1 - 4:
+                    break
+                r.x1 = min(page_r.x1 - 4, r.x1 + max(4.0, block.rect.width * 0.03))
+        for _ in range(60):
+            if text_fits(r, block.text, fontname, fontfile, block.size, block.lineheight) or r.y1 >= page_r.y1 - 2:
+                break
+            r.y1 = min(page_r.y1 - 2, r.y1 + block.size * 0.5)
+        return r
+
+    def replace_block(self, pno: int, block: TextBlock, new_text: str, rect=None, size: float | None = None) -> None:
+        """Remplace le texte d'un bloc, dans la boîte `rect` (déplacée / redimensionnée par
+        l'utilisateur, par défaut celle d'origine), en gardant police et couleur."""
         self._require_upright(pno)
-        if new_text.strip() == block.text.strip():
+        rect = fitz.Rect(rect) if rect is not None else fitz.Rect(block.rect)
+        size = size or block.size
+        if (new_text.strip() == block.text.strip() and abs(size - block.size) < 0.01
+                and all(abs(a - b) < 0.5 for a, b in zip(rect, block.rect))):
             return
         page = self.doc[pno]
-        fontname, fontfile = resolve_font(block.font, block.flags)
+        fontname, fontfile = self.block_font(block)
+        if new_text.strip() and not text_fits(rect, new_text, fontname, fontfile, size, block.lineheight):
+            raise EditError(OVERFLOW)
         self._checkpoint()
         page.add_redact_annot(block.rect + (0.5, 0.5, -0.5, -0.5), fill=False, cross_out=False)
         page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
                               graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
         if new_text.strip():
-            self._insert_text(page, block.rect, new_text, fontname, fontfile,
-                              block.size, block.color, block.lineheight)
+            self._insert_text(page, rect, new_text, fontname, fontfile, size, block.color, block.lineheight)
         self._touch(pno)
 
-    def add_text(self, pno: int, pt, text: str, size: float = 12, color=(0, 0, 0),
-                 family: str = "sans", bold: bool = False, italic: bool = False,
-                 width: float | None = None) -> None:
+    def add_text(self, pno: int, rect, text: str, size: float = 12, color=(0, 0, 0),
+                 family: str = "sans", bold: bool = False, italic: bool = False) -> None:
+        """Ajoute du texte dans la boîte `rect` (coordonnées PDF)."""
         self._require_upright(pno)
         if not text.strip():
             return
-        page = self.doc[pno]
-        w = width or max(60.0, min(320.0, page.rect.x1 - pt[0] - 12))
-        rect = fitz.Rect(pt[0], pt[1], pt[0] + w, pt[1] + size * 1.4)
+        rect = fitz.Rect(rect)
+        fontname = BASE14[(family, bold, italic)]
+        if not text_fits(rect, text, fontname, None, size):
+            raise EditError(OVERFLOW)
         self._checkpoint()
-        self._insert_text(page, rect, text, BASE14[(family, bold, italic)], None, size, color, None)
+        self._insert_text(self.doc[pno], rect, text, fontname, None, size, color, None)
         self._touch(pno)
 
     def highlight(self, pno: int, rect, color=(1, 0.92, 0.2)) -> bool:

@@ -34,7 +34,19 @@ def test_open_render_and_edit(tmp_path):
     win.canvas.grab()
     assert "Modifié" in win.pdf.doc[0].get_text()
 
+    # boîte d'écriture : ouverture, déplacement, validation
+    win.canvas.tool = "edit"
+    block = win.pdf.block_at(1, (80, 95))
+    win.canvas._edit_block(1, block)
+    fr = win.canvas.frame
+    assert fr is not None and fr.bar.isVisible()
+    fr.r = fr.r + (0, 200, 100, 200)
+    fr.edit.setPlainText("Déplacé")
+    assert win.canvas.close_editor(True) and win.canvas.frame is None
+    assert "Déplacé" in win.pdf.doc[1].get_text()
+
     win.canvas.set_zoom(2.0)
+    win.on_undo()
     win.on_undo()
     assert "Bonjour" in win.pdf.doc[0].get_text()
     win.pdf.dirty = False  # évite la boîte « Enregistrer ? » à la fermeture

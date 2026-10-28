@@ -2,7 +2,7 @@ import pytest
 
 fitz = pytest.importorskip("pymupdf", reason="PyMuPDF requis")
 
-from pdfedit.core import EditError, PdfDoc, resolve_font  # noqa: E402
+from pdfedit.core import EditError, PdfDoc, resolve_font, text_fits  # noqa: E402
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def test_undo_redo(pdf_path):
 
 def test_add_text_and_erase(pdf_path):
     pdf = PdfDoc.open(pdf_path)
-    pdf.add_text(1, (72, 200), "Ajout", 12)
+    pdf.add_text(1, fitz.Rect(72, 200, 300, 220), "Ajout", 12)
     assert "Ajout" in text(pdf, 1)
     pdf.erase(0, fitz.Rect(60, 80, 300, 110))
     assert "Bonjour" not in text(pdf)
@@ -76,7 +76,7 @@ def test_page_operations(pdf_path, tmp_path):
     pdf.rotate_page(1)
     assert pdf.doc[1].rotation == 90
     with pytest.raises(EditError):
-        pdf.add_text(1, (10, 10), "x")  # page pivotée : refus explicite
+        pdf.add_text(1, fitz.Rect(10, 10, 100, 30), "x")  # page pivotée : refus explicite
     assert pdf.merge(pdf_path) == 3 and pdf.page_count == 6
     out = tmp_path / "extrait.pdf"
     pdf.extract([0, 1], str(out))
@@ -97,3 +97,38 @@ def test_search_and_fonts(pdf_path):
     assert resolve_font("Helvetica", 0)[0] == "helv"
     assert resolve_font("TimesNewRomanPS-BoldMT", 16)[0] in ("tibo", "Xtimesnewroman10")
     assert resolve_font("Courier", 8)[0] == "cour"
+
+
+def test_box_is_strict_no_auto_grow(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    long_text = "Un texte bien trop long pour la petite boite d'origine " * 4
+    with pytest.raises(EditError):
+        pdf.replace_block(0, b, long_text)  # boîte d'origine : refus, rien n'est modifié
+    assert "Bonjour" in text(pdf) and not pdf.history.undo_stack
+    big = fitz.Rect(b.rect.x0, b.rect.y0, b.rect.x0 + 400, b.rect.y0 + 120)
+    pdf.replace_block(0, b, long_text, big)  # boîte agrandie à la main : accepté
+    assert "Un texte bien trop long" in text(pdf)
+
+
+def test_move_and_resize_block(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    pdf.replace_block(0, b, b.text, fitz.Rect(200, 500, 450, 530), 18)  # même texte, déplacé + agrandi
+    moved = pdf.block_at(0, (210, 515))
+    assert moved and "Bonjour" in moved.text and abs(moved.size - 18) < 0.5
+    assert pdf.block_at(0, (80, 95)) is None
+
+
+def test_initial_rect_fits_text(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    b = pdf.block_at(0, (80, 95))
+    r = pdf.initial_rect(0, b)
+    name, file = pdf.block_font(b)
+    assert r.contains(b.rect) and text_fits(r, b.text, name, file, b.size, b.lineheight)
+
+
+def test_add_text_overflow(pdf_path):
+    pdf = PdfDoc.open(pdf_path)
+    with pytest.raises(EditError):
+        pdf.add_text(0, fitz.Rect(72, 500, 120, 515), "Beaucoup trop de texte pour cette boite", 12)

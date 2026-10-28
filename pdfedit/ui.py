@@ -6,21 +6,22 @@ import os
 import sys
 from collections import OrderedDict
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QIcon, QImage, QKeySequence,
-                           QPainter, QPen, QPixmap)
+                           QPainter, QPen, QPixmap, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QColorDialog, QComboBox,
-                               QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel,
+                               QDockWidget, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
+                               QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QScrollArea, QToolBar, QWidget)
+                               QPlainTextEdit, QScrollArea, QToolBar, QToolButton, QWidget)
 
-from .core import EditError, PdfDoc, fitz, style_of
+from .core import BASE14, OVERFLOW, EditError, PdfDoc, fitz, style_of, text_fits
 
 MARGIN, GAP, CACHE_PAGES = 18, 14, 14
 UI_FONTS = {"sans": "Arial", "serif": "Times New Roman", "mono": "Courier New"}
 TOOLS = {  # id -> (libellé, raccourci, aide)
-    "edit": ("Éditer le texte", "Ctrl+1", "Cliquez sur un bloc de texte pour le modifier (Ctrl+Entrée ou clic ailleurs = valider, Échap = annuler)."),
-    "text": ("Ajouter du texte", "Ctrl+2", "Cliquez où placer le texte."),
+    "edit": ("Éditer le texte", "Ctrl+1", "Cliquez un bloc pour le modifier. Poignées = redimensionner, bord ou ✥ = déplacer. Ctrl+Entrée / ✓ / clic ailleurs = valider, Échap = annuler."),
+    "text": ("Ajouter du texte", "Ctrl+2", "Cliquez (ou glissez pour tracer la boîte), puis tapez. Poignées = redimensionner, ✥ = déplacer."),
     "highlight": ("Surligner", "Ctrl+3", "Glissez sur le texte à surligner."),
     "rect": ("Rectangle", "Ctrl+4", "Glissez pour dessiner un rectangle (couleur choisie)."),
     "erase": ("Gomme", "Ctrl+5", "Glissez sur une zone à effacer (le texte dessous est supprimé)."),
@@ -28,38 +29,233 @@ TOOLS = {  # id -> (libellé, raccourci, aide)
 }
 
 
-class InlineEditor(QPlainTextEdit):
-    """Zone de saisie posée sur la page ; valide à la perte du focus ou Ctrl+Entrée."""
-    done = Signal(str, bool)  # texte, validé ?
+M, HANDLE = 7, 10  # marge autour de la boîte (poignées / bord de déplacement)
+CURSORS = {
+    ("l", "t"): Qt.CursorShape.SizeFDiagCursor, ("r", "b"): Qt.CursorShape.SizeFDiagCursor,
+    ("r", "t"): Qt.CursorShape.SizeBDiagCursor, ("l", "b"): Qt.CursorShape.SizeBDiagCursor,
+    ("c", "t"): Qt.CursorShape.SizeVerCursor, ("c", "b"): Qt.CursorShape.SizeVerCursor,
+    ("l", "m"): Qt.CursorShape.SizeHorCursor, ("r", "m"): Qt.CursorShape.SizeHorCursor,
+    "move": Qt.CursorShape.SizeAllCursor,
+}
 
-    def __init__(self, parent: QWidget):
-        super().__init__(parent)
-        self._finished = False
-        self.document().setDocumentMargin(2)
-        self.textChanged.connect(self.fit)
 
-    def finish(self, commit: bool) -> None:
-        if self._finished:
-            return
-        self._finished = True
-        self.done.emit(self.toPlainText(), commit)
+class TextFrame(QWidget):
+    """Boîte d'écriture posée sur la page, à la taille exacte du futur texte PDF :
+    poignées pour redimensionner, bord ou ✥ pour déplacer, barre avec taille / valider /
+    annuler, et bordure rouge si le texte déborde (rien n'est agrandi automatiquement)."""
+    done = Signal(bool)  # True = valider
 
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key.Key_Escape:
-            self.finish(False)
-        elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and \
-                e.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.finish(True)
+    def __init__(self, canvas: "Canvas", pno: int, rect, text: str, size: float, color,
+                 family: str, bold: bool, italic: bool, fit_fn, on_commit):
+        super().__init__(canvas)
+        self.canvas, self.pno, self.r = canvas, pno, fitz.Rect(rect)
+        self.size, self.fit_fn, self.on_commit = size, fit_fn, on_commit
+        self.family, self.bold, self.italic = family, bold, italic
+        self.overflow = False
+        self.origin = None  # (page, rect) du bloc d'origine, estompé pendant l'édition
+        self._drag = None  # (mode, position globale de départ, rect de départ)
+        self.setMouseTracking(True)
+
+        self.edit = QPlainTextEdit(self)
+        self.edit.setFrameShape(QFrame.Shape.NoFrame)
+        self.edit.document().setDocumentMargin(0)
+        self.edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        c = QColor.fromRgbF(*color)
+        ink = c.name() if c.lightnessF() < 0.55 else "#111111"  # texte clair -> affiché foncé pour rester lisible
+        self.edit.setStyleSheet(f"QPlainTextEdit{{background:#fffff4;color:{ink};"
+                                "selection-background-color:#4c8bf5;selection-color:white;}")
+        self.edit.setPlainText(text)
+        self.edit.installEventFilter(self)
+        self.edit.textChanged.connect(self.schedule_check)
+
+        self.bar = QFrame(canvas)
+        self.bar.setObjectName("bar")
+        lay = QHBoxLayout(self.bar)
+        lay.setContentsMargins(6, 2, 3, 2)
+        lay.setSpacing(6)
+        self.grip = QLabel("✥ Déplacer")
+        self.grip.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.grip.installEventFilter(self)
+        self.spin = QDoubleSpinBox()
+        self.spin.setRange(4, 144)
+        self.spin.setDecimals(1)
+        self.spin.setSingleStep(0.5)
+        self.spin.setSuffix(" pt")
+        self.spin.setValue(round(size, 1))
+        self.spin.setToolTip("Taille du texte")
+        self.spin.valueChanged.connect(self.on_size)
+        self.state = QLabel("⚠ Le texte déborde : agrandissez la boîte")
+        ok, ko = QToolButton(), QToolButton()
+        ok.setText("✓ Valider")
+        ok.setToolTip("Valider (Ctrl+Entrée)")
+        ok.clicked.connect(self.commit)
+        ko.setText("✕")
+        ko.setToolTip("Annuler (Échap)")
+        ko.clicked.connect(lambda: self.done.emit(False))
+        for w in (self.grip, self.spin, self.state, ok, ko):
+            lay.addWidget(w)
+
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(150)
+        self.timer.timeout.connect(self.check)
+        self.reposition()
+        self.check()
+        self.show()
+        self.bar.show()
+        self.edit.setFocus()
+        self.edit.moveCursor(QTextCursor.MoveOperation.End)
+
+    # ---- placement
+    def px_rect(self) -> QRect:
+        z, o = self.canvas.zoom, self.canvas.rects[self.pno].topLeft()
+        return QRect(int(o.x() + self.r.x0 * z), int(o.y() + self.r.y0 * z),
+                     max(8, round(self.r.width * z)), max(8, round(self.r.height * z)))
+
+    def reposition(self) -> None:
+        pr = self.px_rect()
+        self.setGeometry(pr.adjusted(-M, -M, M, M))
+        self.edit.setGeometry(M, M, pr.width(), pr.height())
+        f = QFont(UI_FONTS.get(self.family, "Arial"))
+        f.setPixelSize(max(4, round(self.size * self.canvas.zoom)))
+        f.setBold(self.bold)
+        f.setItalic(self.italic)
+        self.edit.setFont(f)
+        self._place_bar()
+        self.update()
+        self.canvas.update()
+
+    def _place_bar(self) -> None:
+        self.bar.adjustSize()
+        g = self.geometry()
+        y = g.top() - self.bar.height() - 2
+        if y < self.canvas.area.verticalScrollBar().value():  # pas de place visible au-dessus
+            y = g.bottom() + 3
+        x = max(0, min(g.left(), self.canvas.width() - self.bar.width() - 4))
+        self.bar.move(x, y)
+        self.bar.raise_()
+        self.raise_()
+
+    def dispose(self) -> None:
+        self.timer.stop()
+        self.hide()
+        self.bar.hide()
+        self.bar.deleteLater()
+        self.deleteLater()
+
+    # ---- débordement
+    def schedule_check(self) -> None:
+        self.timer.start()
+
+    def check(self) -> bool:
+        self.overflow = not self.fit_fn(self.r, self.edit.toPlainText(), self.size)
+        self.state.setVisible(self.overflow)
+        bg = "#c5221f" if self.overflow else "#2b5fb8"
+        self.bar.setStyleSheet(
+            f"#bar{{background:{bg};border-radius:4px;}} QLabel{{color:white;font-weight:bold;}}"
+            "QToolButton{color:white;font-weight:bold;padding:2px 6px;border:none;}"
+            "QToolButton:hover{background:rgba(255,255,255,0.18);}")
+        self._place_bar()
+        self.update()
+        return not self.overflow
+
+    def on_size(self, v: float) -> None:
+        self.size = float(v)
+        self.reposition()
+        self.schedule_check()
+
+    def commit(self) -> bool:
+        if not self.check():
+            self.canvas.message.emit(OVERFLOW)
+            self.edit.setFocus()
+            return False
+        self.done.emit(True)
+        return True
+
+    # ---- poignées / déplacement
+    def _handles(self) -> dict:
+        w, h, s = self.width(), self.height(), HANDLE
+        xs = {"l": 0, "c": (w - s) // 2, "r": w - s}
+        ys = {"t": 0, "m": (h - s) // 2, "b": h - s}
+        return {(kx, ky): QRect(x, y, s, s) for ky, y in ys.items() for kx, x in xs.items()
+                if (kx, ky) != ("c", "m")}
+
+    def _hit(self, pos):
+        for k, r in self._handles().items():
+            if r.adjusted(-3, -3, 3, 3).contains(pos):
+                return k
+        return "move"
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        col = QColor("#d93025") if self.overflow else QColor("#2b5fb8")
+        p.setPen(QPen(col, 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(self.rect().adjusted(M - 2, M - 2, -(M - 1), -(M - 1)))
+        p.setPen(QPen(col, 1.5))
+        p.setBrush(QColor("white"))
+        for r in self._handles().values():
+            p.drawRect(r.adjusted(1, 1, -1, -1))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._drag = (self._hit(e.position().toPoint()), e.globalPosition(), fitz.Rect(self.r))
+
+    def mouseMoveEvent(self, e):
+        if self._drag:
+            self._drag_to(e.globalPosition())
         else:
-            super().keyPressEvent(e)
+            self.setCursor(CURSORS[self._hit(e.position().toPoint())])
 
-    def focusOutEvent(self, e):
-        super().focusOutEvent(e)
-        self.finish(True)
+    def mouseReleaseEvent(self, e):
+        self._drag = None
 
-    def fit(self) -> None:
-        h = int(self.document().size().height()) + 8
-        self.setFixedHeight(max(self.minimumHeight(), h))
+    def _drag_to(self, gpos) -> None:
+        mode, start, r0 = self._drag
+        z = self.canvas.zoom
+        dx, dy = (gpos.x() - start.x()) / z, (gpos.y() - start.y()) / z
+        pw, ph = self.canvas.sizes_pt[self.pno]
+        r = fitz.Rect(r0)
+        if mode == "move":
+            dx = min(max(dx, -r0.x0), pw - r0.x1)
+            dy = min(max(dy, -r0.y0), ph - r0.y1)
+            r = r0 + (dx, dy, dx, dy)
+        else:
+            kx, ky = mode
+            min_w, min_h = 12.0, self.size * 1.2
+            if kx == "l":
+                r.x0 = min(max(0.0, r0.x0 + dx), r.x1 - min_w)
+            elif kx == "r":
+                r.x1 = max(min(pw, r0.x1 + dx), r.x0 + min_w)
+            if ky == "t":
+                r.y0 = min(max(0.0, r0.y0 + dy), r.y1 - min_h)
+            elif ky == "b":
+                r.y1 = max(min(ph, r0.y1 + dy), r.y0 + min_h)
+        self.r = r
+        self.reposition()
+        self.schedule_check()
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if obj is self.edit and t == QEvent.Type.KeyPress:
+            if ev.key() == Qt.Key.Key_Escape:
+                self.done.emit(False)
+                return True
+            if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and \
+                    ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.commit()
+                return True
+        elif obj is self.grip:
+            if t == QEvent.Type.MouseButtonPress and ev.button() == Qt.MouseButton.LeftButton:
+                self._drag = ("move", ev.globalPosition(), fitz.Rect(self.r))
+                return True
+            if t == QEvent.Type.MouseMove and self._drag:
+                self._drag_to(ev.globalPosition())
+                return True
+            if t == QEvent.Type.MouseButtonRelease:
+                self._drag = None
+                return True
+        return super().eventFilter(obj, ev)
 
 
 class Canvas(QWidget):
@@ -83,7 +279,7 @@ class Canvas(QWidget):
         self.cache: OrderedDict = OrderedDict()
         self.drag = None
         self.hover = None
-        self.editor: InlineEditor | None = None
+        self.frame: TextFrame | None = None
         self.hits: list = []
         self.hit_i = -1
         self._cur_page = -1
@@ -134,6 +330,8 @@ class Canvas(QWidget):
             self.tops.append(y)
             y += ph + GAP
         self.resize(width, y - GAP + MARGIN)
+        if self.frame:
+            self.frame.reposition()
 
     def page_at(self, y: int) -> int:
         return max(0, min(bisect.bisect_right(self.tops, y) - 1, len(self.tops) - 1))
@@ -169,7 +367,6 @@ class Canvas(QWidget):
         z = max(0.25, min(5.0, z))
         if not self.pdf or abs(z - self.zoom) < 1e-3:
             return
-        self.close_editor(True)
         sb, vph = self.area.verticalScrollBar(), self.area.viewport().height()
         yc = sb.value() + vph // 2
         pno = self.page_at(yc)
@@ -256,6 +453,14 @@ class Canvas(QWidget):
         def px(rect):
             return QRectF(o.x() + rect.x0 * z, o.y() + rect.y0 * z, rect.width * z, rect.height * z)
 
+        fr = self.frame
+        if fr and fr.origin and fr.origin[0] == pno:  # l'ancien emplacement, qui sera effacé
+            p.fillRect(px(fr.origin[1]), QColor(255, 255, 255, 215))
+        if self.tool == "edit" and not self.pdf.doc[pno].rotation:
+            p.setPen(QPen(QColor(76, 139, 245, 120), 1, Qt.PenStyle.DotLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for b in self.pdf.text_blocks(pno):
+                p.drawRect(px(b.rect))
         for i, (hp, hr) in enumerate(self.hits):
             if hp == pno:
                 p.fillRect(px(hr), QColor(255, 140, 0, 130) if i == self.hit_i else QColor(255, 235, 0, 110))
@@ -276,19 +481,25 @@ class Canvas(QWidget):
     def mousePressEvent(self, e):
         if not self.pdf or e.button() != Qt.MouseButton.LeftButton:
             return
+        had_frame = self.frame is not None
+        if had_frame and not self.close_editor(True):  # clic hors de la boîte = valider
+            return
         pos = e.position().toPoint()
         hit = self.locate(pos)
         if hit is None:
             return
         pno, pt = hit
         if self.tool == "edit":
+            if self.pdf.doc[pno].rotation:
+                self.message.emit("Remettez la page à 0° (Pivoter) pour éditer son texte.")
+                return
             block = self.pdf.block_at(pno, (pt.x(), pt.y()))
             if block:
                 self._edit_block(pno, block)
-            else:
+            elif not had_frame:
                 self.message.emit("Pas de texte à cet endroit (page scannée ? utilisez « Ajouter du texte »).")
-        elif self.tool == "text":
-            self._new_text(pno, pt)
+        elif self.tool == "text" and had_frame:
+            return  # ce clic servait juste à valider la boîte précédente
         else:
             self.drag = [pno, QPointF(pos), QPointF(pos)]
 
@@ -323,12 +534,22 @@ class Canvas(QWidget):
         self.drag = None
         self.update()
         sel = QRectF(a, b).normalized()
-        if sel.width() < 4 or sel.height() < 4:
-            return
         o, z = self.rects[pno].topLeft(), self.zoom
         rect = fitz.Rect((sel.left() - o.x()) / z, (sel.top() - o.y()) / z,
                          (sel.right() - o.x()) / z, (sel.bottom() - o.y()) / z)
         t = self.tool
+        if t == "text":
+            if self.pdf.doc[pno].rotation:
+                self.message.emit("Remettez la page à 0° (Pivoter) pour y ajouter du texte.")
+                return
+            if sel.width() < 8 or sel.height() < 8:  # simple clic : boîte d'une ligne par défaut
+                x, y = rect.x0, rect.y0
+                w = max(60.0, min(320.0, self.sizes_pt[pno][0] - x - 12))
+                rect = fitz.Rect(x, y, x + w, y + self.opt_size * 1.5)
+            self._new_text(pno, rect)
+            return
+        if sel.width() < 4 or sel.height() < 4:
+            return
         if t == "highlight":
             def op():
                 if not self.pdf.highlight(pno, rect):
@@ -354,53 +575,64 @@ class Canvas(QWidget):
         except Exception as ex:  # erreur inattendue de PyMuPDF
             self.error.emit(f"Erreur : {ex}")
 
-    # ------------------------------------------------------------------ éditeur en ligne
-    def _start_editor(self, pno, rect, text, size, color, family, bold, italic, on_done) -> None:
-        self.close_editor(True)
-        z, o = self.zoom, self.rects[pno].topLeft()
-        ed = InlineEditor(self)
-        font = QFont(UI_FONTS.get(family, "Arial"))
-        font.setPixelSize(max(6, int(size * z)))
-        font.setBold(bold)
-        font.setItalic(italic)
-        ed.setFont(font)
-        c = QColor.fromRgbF(*color)
-        ed.setStyleSheet(f"QPlainTextEdit{{background:#fffef2;color:{c.name()};"
-                         "border:2px solid #4c8bf5;}")
-        ed.setPlainText(text)
-        ed.setMinimumHeight(int(rect.height * z) + 6)
-        ed.setGeometry(int(o.x() + rect.x0 * z) - 3, int(o.y() + rect.y0 * z) - 3,
-                       max(int(rect.width * z) + 14, 140), int(rect.height * z) + 6)
-        ed.fit()
-        ed.done.connect(lambda txt, ok: self._editor_done(ed, txt, ok, on_done))
-        self.editor = ed
-        ed.show()
-        ed.setFocus()
+    # ------------------------------------------------------------------ boîte d'écriture
+    def _open_frame(self, pno, rect, text, size, color, family, bold, italic, fit_fn, on_commit) -> None:
+        if size * self.zoom < 13:  # texte trop petit à l'écran : on zoome pour une saisie lisible
+            self.set_zoom(min(4.0, 15.0 / max(size, 1.0)))
+        fr = TextFrame(self, pno, rect, text, size, color, family, bold, italic, fit_fn, on_commit)
+        fr.done.connect(lambda ok, f=fr: self._frame_done(f, ok))
+        self.frame = fr
+        self.hover = None
+        self.update()
+        QTimer.singleShot(0, lambda f=fr: self.frame is f and self.area.ensureWidgetVisible(f, 60, 90))
 
-    def _editor_done(self, ed: InlineEditor, text: str, ok: bool, on_done) -> None:
-        if self.editor is ed:
-            self.editor = None
-        ed.hide()
-        ed.deleteLater()
+    def _frame_done(self, fr: TextFrame, ok: bool) -> None:
+        if self.frame is not fr:
+            return
         if ok:
-            self._apply(lambda: on_done(text))
+            try:
+                fr.on_commit(fr.edit.toPlainText(), fitz.Rect(fr.r), fr.size)
+            except EditError as ex:  # la boîte reste ouverte, rien n'est perdu
+                self.error.emit(str(ex))
+                return
+            except Exception as ex:
+                self.error.emit(f"Erreur : {ex}")
+                return
+        self.frame = None
+        fr.dispose()
+        self.update()
+        if ok:
+            self.edited.emit()
 
-    def close_editor(self, commit: bool) -> None:
-        if self.editor:
-            self.editor.finish(commit)
+    def close_editor(self, commit: bool) -> bool:
+        """Ferme la boîte en cours. Renvoie False si elle reste ouverte (texte qui déborde)."""
+        fr = self.frame
+        if fr is None:
+            return True
+        if commit:
+            return fr.commit() and self.frame is None
+        fr.done.emit(False)
+        return True
 
     def _edit_block(self, pno, block) -> None:
         fam, bold, italic = style_of(block.font, block.flags)
-        self._start_editor(pno, block.rect, block.text, block.size, block.color, fam, bold, italic,
-                           lambda txt: self.pdf.replace_block(pno, block, txt))
+        fontname, fontfile = self.pdf.block_font(block)
+        lh = block.lineheight
+        self._open_frame(
+            pno, self.pdf.initial_rect(pno, block), block.text, block.size, block.color, fam, bold, italic,
+            lambda r, t, s: text_fits(r, t, fontname, fontfile, s, lh),
+            lambda t, r, s: self.pdf.replace_block(pno, block, t, r, s))
+        if self.frame:
+            self.frame.origin = (pno, fitz.Rect(block.rect))
 
-    def _new_text(self, pno, pt) -> None:
-        w = max(60.0, min(320.0, self.sizes_pt[pno][0] - pt.x() - 12))
-        rect = fitz.Rect(pt.x(), pt.y(), pt.x() + w, pt.y() + self.opt_size * 1.4)
+    def _new_text(self, pno, rect) -> None:
         fam, size, bold, italic, color = (self.opt_family, self.opt_size, self.opt_bold,
                                           self.opt_italic, self.opt_color)
-        self._start_editor(pno, rect, "", size, color, fam, bold, italic,
-                           lambda txt: self.pdf.add_text(pno, (pt.x(), pt.y()), txt, size, color, fam, bold, italic, w))
+        fontname = BASE14[(fam, bold, italic)]
+        self._open_frame(
+            pno, rect, "", size, color, fam, bold, italic,
+            lambda r, t, s: text_fits(r, t, fontname, None, s),
+            lambda t, r, s: self.pdf.add_text(pno, r, t, s, color, fam, bold, italic))
 
     # ------------------------------------------------------------------ recherche
     def set_hits(self, hits: list) -> None:
@@ -557,6 +789,8 @@ class MainWindow(QMainWindow):
     def select_tool(self, tid: str) -> None:
         self.canvas.close_editor(True)
         self.canvas.tool = tid
+        self.canvas.hover = None
+        self.canvas.update()
         self.tool_actions[tid].setChecked(True)
         self.statusBar().showMessage(TOOLS[tid][2], 8000)
 
@@ -643,7 +877,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ fichiers
     def maybe_save(self) -> bool:
         """True si on peut continuer (fermer / ouvrir un autre fichier)."""
-        self.canvas.close_editor(True)
+        if not self.canvas.close_editor(True):
+            return False
         if not (self.pdf and self.pdf.dirty):
             return True
         r = QMessageBox.question(self, "PDF Édit", "Enregistrer les modifications ?",
@@ -683,7 +918,8 @@ class MainWindow(QMainWindow):
         self.update_ui()
 
     def on_save(self, *_) -> bool:
-        self.canvas.close_editor(True)
+        if not self.canvas.close_editor(True):
+            return False
         if not self.pdf:
             return False
         if not self.pdf.path:
@@ -691,7 +927,8 @@ class MainWindow(QMainWindow):
         return self._save(self.pdf.path)
 
     def on_save_as(self, *_) -> bool:
-        self.canvas.close_editor(True)
+        if not self.canvas.close_editor(True):
+            return False
         if not self.pdf:
             return False
         path, _ = QFileDialog.getSaveFileName(self, "Enregistrer sous", self.pdf.path or "", "PDF (*.pdf)")
@@ -711,8 +948,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ opérations
     def _run(self, fn) -> None:
-        self.canvas.close_editor(True)
-        if not self.pdf:
+        if not self.canvas.close_editor(True) or not self.pdf:
             return
         try:
             fn()
@@ -743,6 +979,8 @@ class MainWindow(QMainWindow):
         self._run(lambda: self.pdf.duplicate_page(p))
 
     def on_delete(self, *_):
+        if self.canvas.frame:  # Ctrl+Suppr pendant la saisie ne doit jamais supprimer une page
+            return
         pages = self.selected_pages()
         self._run(lambda: self.pdf.delete_pages(pages))
 
