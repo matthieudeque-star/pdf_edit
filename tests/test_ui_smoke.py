@@ -6,54 +6,95 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 fitz = pytest.importorskip("pymupdf", reason="PyMuPDF requis")
 pytest.importorskip("PySide6", reason="PySide6 requis")
 
+from PySide6.QtGui import QTextCursor  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from pdfedit.ui import MainWindow  # noqa: E402
+from tools.sample import make_sample  # noqa: E402
 
 
-def test_open_render_and_edit(tmp_path):
-    doc = fitz.open()
-    for i in range(3):
-        doc.new_page().insert_text((72, 100), f"Page {i + 1} Bonjour", fontsize=14)
-    path = tmp_path / "t.pdf"
-    doc.save(path)
-
+@pytest.fixture
+def win(tmp_path):
     app = QApplication.instance() or QApplication([])
-    win = MainWindow()
-    win.show()
-    win.open_path(str(path))
+    w = MainWindow()
+    w.resize(1300, 900)
+    w.show()
+    w.open_path(make_sample(str(tmp_path / "s.pdf")))
     app.processEvents()
+    yield w
+    if w.pdf:
+        w.pdf.dirty = False  # évite la boîte « Enregistrer ? » à la fermeture
+    w.find_dialog.hide()
+    w.close()
 
-    assert win.pdf.page_count == 3 and win.thumbs.count() == 3
-    win.canvas.grab()  # force un rendu complet
-    assert len(win.canvas.cache) >= 1
 
-    block = win.pdf.block_at(0, (80, 95))
-    win.pdf.replace_text(0, block, "Modifié")
-    win.on_edited()
+def paras(win, pno=0):
+    return ["".join(c for c, _ in p) for b in win.pdf.text_blocks(pno) for p in win.pdf.paragraphs(b)]
+
+
+def test_open_render(win):
+    assert win.pdf.page_count == 2 and win.thumbs.count() == 2
     win.canvas.grab()
-    assert "Modifié" in win.pdf.doc[0].get_text()
+    assert len(win.canvas.cache) >= 1
+    assert win.ribbon.count() == 5
 
-    # boîte d'écriture : ouverture, déplacement, validation
-    win.canvas.tool = "edit"
-    block = win.pdf.block_at(1, (80, 95))
-    win.canvas._edit_block(1, block)
-    fr = win.canvas.frame
-    assert fr is not None and fr.bar.isVisible()
-    # sélection du mot "Bonjour" puis gras : seul ce mot change de style
+
+def test_click_type_commit(win):
+    c = win.canvas
+    hit = win.pdf.find("glissières")[0]
+    r = hit[5][0]
+    assert c.edit_at(0, (r.x0 + 0.5, (r.y0 + r.y1) / 2))
+    fr = c.frame
+    assert fr is not None and fr.mode == "block"
+    # le curseur est placé là où on a cliqué (au début de « glissières »)
+    text = fr.edit.toPlainText()
+    pos = fr.edit.textCursor().position()
+    assert text[pos:pos + 10] == "glissières" or text[pos - 1:pos + 9] == "glissières"
     cur = fr.edit.textCursor()
-    cur.setPosition(7)
-    cur.setPosition(14, cur.MoveMode.KeepAnchor)
+    cur.setPosition(text.index("glissières"))
     fr.edit.setTextCursor(cur)
-    fr.restyle(bold=True)
-    sids = [sid for _, sid in fr.lines()[0]]
-    assert len(set(sids[7:14])) == 1 and sids[7] != sids[0]
-    assert win.canvas.close_editor(True) and win.canvas.frame is None
-    assert "Page 2 Bonjour" in win.pdf.doc[1].get_text()
+    fr.edit.insertPlainText("nouvelles ")
+    assert c.close_editor(True) and c.frame is None
+    assert any("des nouvelles glissières" in p and p.endswith("constatée.") for p in paras(win))
+    assert any(p.startswith("Points à suivre") for p in paras(win))
+    win.on_undo()
+    assert not any("nouvelles" in p for p in paras(win))
 
-    win.canvas.set_zoom(2.0)
-    win.on_undo()
-    win.on_undo()
-    assert "Bonjour" in win.pdf.doc[0].get_text()
-    win.pdf.dirty = False  # évite la boîte « Enregistrer ? » à la fermeture
-    win.close()
+
+def test_ribbon_formats_selection_only(win):
+    c = win.canvas
+    hit = win.pdf.find("mardi")[0]
+    r = hit[5][0]
+    c.edit_at(0, (r.x0 + 1, (r.y0 + r.y1) / 2))
+    fr = c.frame
+    text = fr.edit.toPlainText()
+    i = text.index("mardi")
+    cur = fr.edit.textCursor()
+    cur.setPosition(i)
+    cur.setPosition(i + 5, QTextCursor.MoveMode.KeepAnchor)
+    fr.edit.setTextCursor(cur)
+    win.fmt_toggle("underline")
+    win.fmt(color=(1.0, 0.0, 0.0))
+    sids = [sid for _, sid in fr.paragraphs()[0]]
+    assert len(set(sids[i:i + 5])) == 1 and sids[i] != sids[0]
+    st = fr.styles[sids[i]]
+    assert st.underline and st.color == (1.0, 0.0, 0.0)
+    assert win.actions["underline"].isChecked()
+    assert c.close_editor(True)
+    b = next(b for b in win.pdf.text_blocks(0) if "mardi" in b.text)
+    styled = {ch.c: b.styles[ch.sid] for line in b.lines for ch in line if ch.c in "mardi"}
+    assert styled["m"].underline
+
+
+def test_text_box_and_find_replace(win):
+    c = win.canvas
+    c.new_text_box(1, fitz.Rect(60, 700, 400, 730))
+    c.frame.edit.insertPlainText("Signature du chef de chantier")
+    assert c.close_editor(True)
+    assert "Signature du chef de chantier" in win.pdf.page_text(1)
+    win.find_dialog.open_for(True)
+    win.find_dialog.find.setText("PR")
+    assert len(win.find_dialog.matches) >= 4
+    win.find_dialog.repl.setText("point de repère")
+    win.find_dialog.replace_all()
+    assert "point de repère 115" in win.pdf.page_text(0)

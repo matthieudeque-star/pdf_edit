@@ -465,8 +465,12 @@ def _segment(block: TextBlock, page_right: float) -> list[Unit]:
         ink = [c for c in line if c.c.strip()]
         size = max(st[c.sid].size for c in ink)
         gaps = [b.bbox.x0 - a.bbox.x1 for a, b in zip(ink, ink[1:])]
+        fw_end = next((i for i, c in enumerate(line) if i > 0 and not c.c.strip() and line[i - 1].c.strip()),
+                      len(line))
+        first_word = [c for c in line[:fw_end] if c.c.strip()]
         L.append({"x0": ink[0].x, "x1": ink[-1].bbox.x1, "y": ink[0].y, "size": size,
-                  "rigid": any(g > 1.5 * size for g in gaps), "first": ink[0].c})
+                  "rigid": any(g > 1.5 * size for g in gaps), "first": ink[0].c,
+                  "fw": (first_word[-1].bbox.x1 - first_word[0].x) if first_word else 0.0})
     col_left = min(l["x0"] for l in L)
     col_right = max(l["x1"] for l in L)
     units: list = []
@@ -477,7 +481,7 @@ def _segment(block: TextBlock, page_right: float) -> list[Unit]:
             p = L[cur[-1]]
             if p["rigid"] or l["rigid"] or l["y"] - p["y"] > 1.5 * block.pitch \
                     or abs(l["size"] - p["size"]) > 0.15 * p["size"] \
-                    or p["x1"] < col_right - max(3 * p["size"], 0.12 * (col_right - col_left)) \
+                    or p["x1"] + 0.3 * p["size"] + l["fw"] < col_right - 1 \
                     or l["first"] in BULLETS:
                 new = True
             elif len(cur) >= 2 and abs(l["x0"] - L[cur[1]]["x0"]) > l["size"]:
@@ -788,7 +792,7 @@ class PdfDoc:
                     lst[-1][1] = x + w
                 else:
                     lst.append([x, x + w])
-            if t.strip():
+            if t:
                 tw = writers.setdefault(st.color, fitz.TextWriter(page.rect))
                 tw.append((x, y), t, font=fc.font, fontsize=st.size)
         for (_, color), rects in runs_hl.items():
@@ -921,8 +925,8 @@ class PdfDoc:
         self._checkpoint()
         self._erase_chars(pno, redact, styles)
         found = self._page_chars(pno)
-        for ch in keep:  # un voisin emporté par l'effacement est réécrit à l'identique
-            if ch.c.strip() and not self._present(found, ch):
+        for ch in keep:  # un voisin (lettre ou espace) emporté par l'effacement est réécrit à l'identique
+            if not self._present(found, ch):
                 placed.append((ch.x, ch.y, ch.c, ch.sid))
         self._write_chars(page, pno, styles, placed, flows)
         self._touch(pno)
