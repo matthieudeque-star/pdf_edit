@@ -1,0 +1,18 @@
+name: wheels
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  wheels:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Telecharger PyMuPDF pour l'environnement de developpement
+        run: |
+          mkdir w && cd w
+          pip download pymupdf --no-deps --only-binary=:all: --python-version 3.13 --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 -d .
+          ls -la
+          git init -q -b wheels
+          git config user.name ci && git config user.email ci@localhost
+          git add -A && git commit -q -m wheels
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" wheels:wheels
