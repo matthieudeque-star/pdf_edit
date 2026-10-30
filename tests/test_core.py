@@ -55,7 +55,7 @@ def test_only_changed_chars_are_touched(pdf_path):
     before = chars(pdf)
     pdf.replace_text(0, pdf.block_at(0, (80, 95)), "Bonjour le MONDE")
     after = chars(pdf)
-    assert {c for c in before if c[2] == 100.0 and c[1] < 140} <= after  # début de ligne immobile
+    assert {c for c in before if c[2] == 100.0 and c[1] < 135} <= after  # "Bonjour le " immobile
     assert {c for c in before if c[2] != 100.0} <= after  # tout le reste de la page immobile
     assert "Bonjour le MONDE" in pdf.page_text(0)
     # le bloc reste UN bloc après modification : on peut le rééditer

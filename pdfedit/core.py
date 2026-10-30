@@ -750,10 +750,11 @@ class PdfDoc:
         if key not in self._embedded:
             choice = None
             target = font_name.split("+")[-1]
+            want = _norm(font_name)
             try:
                 for f in self.doc[pno].get_fonts():
                     xref, ext, basefont = f[0], f[1], f[3]
-                    if ext == "n/a" or basefont.split("+")[-1] != target:
+                    if ext == "n/a" or _norm(basefont) != want:  # « Nimbus Sans » = « NimbusSans »
                         continue
                     buf = self.doc.extract_font(xref)[3]
                     if buf:
