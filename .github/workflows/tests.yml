@@ -21,6 +21,10 @@ jobs:
       - name: Bibliotheques systeme (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 libgl1 fonts-dejavu-core fonts-liberation
+      - name: Polices pour l'affichage hors ecran (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "QT_QPA_FONTDIR=C:\\Windows\\Fonts" >> $GITHUB_ENV
       - name: Dependances
         run: pip install -r requirements.txt pytest
       - name: Tests

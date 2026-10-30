@@ -2,9 +2,16 @@
 
 Principe : le PDF est ouvert depuis la mémoire (pas verrouillé sur disque), chaque
 modification prend d'abord un instantané pour l'annuler/rétablir.
+
+Édition de texte « façon Word » : le texte est regroupé par position sur la page (lignes,
+blocs, paragraphes). Quand on modifie un paragraphe, seuls les caractères qui changent sont
+effacés puis réécrits ; si une ligne devient trop longue, les mots glissent sur les lignes
+suivantes de CE paragraphe uniquement. Le reste de la page ne bouge pas.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import functools
 import os
 import statistics
@@ -28,31 +35,43 @@ BASE14 = {  # polices intégrées à PyMuPDF (dernier recours)
     ("mono", False, True): "coit", ("mono", True, True): "cobi",
 }
 
-# famille normalisée -> fichiers (normal, gras, italique, gras-italique)
+# clé -> (nom affiché, fichiers (normal, gras, italique, gras-italique))
 SYSTEM_FONTS = {
-    "arial": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
-    "helvetica": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
-    "calibri": ("calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"),
-    "cambria": ("cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"),
-    "timesnewroman": ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
-    "times": ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
-    "verdana": ("verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"),
-    "georgia": ("georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"),
-    "couriernew": ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
-    "courier": ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
-    "segoeui": ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"),
-    "tahoma": ("tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"),
-    "trebuchet": ("trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"),
-    "garamond": ("GARA.TTF", "GARABD.TTF", "GARAIT.TTF", "GARABD.TTF"),
-    "centurygothic": ("GOTHIC.TTF", "GOTHICB.TTF", "GOTHICI.TTF", "GOTHICBI.TTF"),
-    "dejavusans": ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"),
+    "arial": ("Arial", ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")),
+    "arialnarrow": ("Arial Narrow", ("ARIALN.TTF", "ARIALNB.TTF", "ARIALNI.TTF", "ARIALNBI.TTF")),
+    "bookantiqua": ("Book Antiqua", ("BKANT.TTF", "ANTQUAB.TTF", "ANTQUAI.TTF", "ANTQUABI.TTF")),
+    "calibri": ("Calibri", ("calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf")),
+    "cambria": ("Cambria", ("cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf")),
+    "candara": ("Candara", ("Candara.ttf", "Candarab.ttf", "Candarai.ttf", "Candaraz.ttf")),
+    "centurygothic": ("Century Gothic", ("GOTHIC.TTF", "GOTHICB.TTF", "GOTHICI.TTF", "GOTHICBI.TTF")),
+    "comicsansms": ("Comic Sans MS", ("comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf")),
+    "consolas": ("Consolas", ("consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf")),
+    "constantia": ("Constantia", ("constan.ttf", "constanb.ttf", "constani.ttf", "constanz.ttf")),
+    "corbel": ("Corbel", ("corbel.ttf", "corbelb.ttf", "corbeli.ttf", "corbelz.ttf")),
+    "couriernew": ("Courier New", ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf")),
+    "garamond": ("Garamond", ("GARA.TTF", "GARABD.TTF", "GARAIT.TTF", "GARABD.TTF")),
+    "georgia": ("Georgia", ("georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf")),
+    "segoeui": ("Segoe UI", ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf")),
+    "tahoma": ("Tahoma", ("tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf")),
+    "timesnewroman": ("Times New Roman", ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")),
+    "trebuchetms": ("Trebuchet MS", ("trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf")),
+    "verdana": ("Verdana", ("verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf")),
+    "liberationsans": ("Liberation Sans", ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf",
+                                           "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf")),
+    "liberationserif": ("Liberation Serif", ("LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf",
+                                             "LiberationSerif-Italic.ttf", "LiberationSerif-BoldItalic.ttf")),
+    "liberationmono": ("Liberation Mono", ("LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf",
+                                           "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf")),
+    "dejavusans": ("DejaVu Sans", ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf",
+                                   "DejaVuSans-BoldOblique.ttf")),
+    "dejavuserif": ("DejaVu Serif", ("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-Italic.ttf",
+                                     "DejaVuSerif-BoldItalic.ttf")),
 }
-DISPLAY = {"arial": "Arial", "helvetica": "Arial", "calibri": "Calibri", "cambria": "Cambria",
-           "timesnewroman": "Times New Roman", "times": "Times New Roman", "verdana": "Verdana",
-           "georgia": "Georgia", "couriernew": "Courier New", "courier": "Courier New",
-           "segoeui": "Segoe UI", "tahoma": "Tahoma", "trebuchet": "Trebuchet MS",
-           "garamond": "Garamond", "centurygothic": "Century Gothic", "dejavusans": "DejaVu Sans"}
-GENERIC = {"sans": ("arial", "dejavusans"), "serif": ("timesnewroman",), "mono": ("couriernew",)}
+ALIASES = {"helvetica": "arial", "times": "timesnewroman", "courier": "couriernew",
+           "trebuchet": "trebuchetms", "segoe": "segoeui", "comicsans": "comicsansms"}
+GENERIC = {"sans": ("arial", "liberationsans", "dejavusans"),
+           "serif": ("timesnewroman", "liberationserif", "dejavuserif"),
+           "mono": ("couriernew", "liberationmono")}
 
 # remplacements si la police n'a pas le caractère
 SUBSTITUTES = {
@@ -62,6 +81,7 @@ SUBSTITUTES = {
     "\u2022": "-", "\u0153": "oe", "\u0152": "OE", "\u20ac": "EUR", "\ufb00": "ff", "\ufb01": "fi",
     "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\u00a0": " ",
 }
+BULLETS = "•▪◦●○■□➢►-–—*"
 
 
 def _font_dirs() -> list[str]:
@@ -72,11 +92,12 @@ def _font_dirs() -> list[str]:
         if local:
             dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
     dirs += ["/Library/Fonts", "/System/Library/Fonts/Supplemental",
-             "/usr/share/fonts/truetype/msttcorefonts", "/usr/share/fonts/truetype/dejavu"]
+             "/usr/share/fonts/truetype/msttcorefonts", "/usr/share/fonts/truetype/liberation",
+             "/usr/share/fonts/truetype/liberation2", "/usr/share/fonts/truetype/dejavu"]
     return [d for d in dirs if os.path.isdir(d)]
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=512)
 def _find_font_file(filename: str) -> str | None:
     for d in _font_dirs():
         for name in (filename, filename.lower(), filename.upper()):
@@ -104,6 +125,29 @@ def _norm(name: str) -> str:
     return "".join(ch for ch in name.split("+")[-1].lower() if ch.isalnum())
 
 
+def match_face(font_name: str) -> str:
+    """Clé SYSTEM_FONTS correspondant à un nom de police PDF ("" si inconnue)."""
+    n = _norm(font_name)
+    for alias, key in ALIASES.items():
+        if n.startswith(alias) and not any(n.startswith(k) for k in SYSTEM_FONTS if len(k) > len(alias)):
+            return key
+    for key in sorted(SYSTEM_FONTS, key=len, reverse=True):
+        if n.startswith(key):
+            return key
+    return ""
+
+
+@functools.lru_cache(maxsize=1)
+def available_faces() -> list[tuple[str, str]]:
+    """Polices installées utilisables : [(clé, nom affiché)], triées par nom."""
+    out, seen = [], set()
+    for key, (label, files) in SYSTEM_FONTS.items():
+        if label not in seen and _find_font_file(files[0]):
+            out.append((key, label))
+            seen.add(label)
+    return sorted(out, key=lambda kv: kv[1].lower())
+
+
 @dataclass
 class FontChoice:
     font: "fitz.Font"
@@ -112,20 +156,20 @@ class FontChoice:
     file: str | None = None
     buffer: bytes | None = None
     original: bool = False  # police intégrée au PDF d'origine
+    face: str = ""
 
 
-@functools.lru_cache(maxsize=64)
-def system_font(hint: str, family: str, bold: bool, italic: bool) -> FontChoice:
-    """Police système la plus proche de `hint` (nom de police PDF), sinon générique."""
+@functools.lru_cache(maxsize=128)
+def system_font(hint: str, family: str, bold: bool, italic: bool, face: str = "") -> FontChoice:
+    """Police système : `face` si donnée, sinon la plus proche de `hint` (nom PDF), sinon générique."""
     idx = (1 if bold else 0) + (2 if italic else 0)
-    norm = _norm(hint)
-    keys = [k for k in SYSTEM_FONTS if norm.startswith(k)] + list(GENERIC.get(family, ("arial",)))
+    keys = [k for k in (face, match_face(hint)) if k] + list(GENERIC.get(family, GENERIC["sans"]))
     for k in keys:
-        path = _find_font_file(SYSTEM_FONTS[k][idx])
+        label, files = SYSTEM_FONTS[k]
+        path = _find_font_file(files[idx]) or (idx and _find_font_file(files[0]))
         if path:
             try:
-                label = DISPLAY.get(k, k) + (" gras" if bold else "") + (" italique" if italic else "")
-                return FontChoice(fitz.Font(fontfile=path), path, label, file=path)
+                return FontChoice(fitz.Font(fontfile=path), path, label, file=path, face=k)
             except Exception:
                 continue
     name = BASE14[(family, bold, italic)]
@@ -157,7 +201,8 @@ OVERFLOW = "Le texte dépasse de la boîte : agrandissez-la (poignées) ou rédu
 
 @dataclass(frozen=True)
 class CStyle:
-    """Style d'un caractère. `font` = nom de la police PDF d'origine ("" pour du texte ajouté)."""
+    """Style d'un caractère. `font` = nom de la police PDF d'origine ("" pour du texte ajouté),
+    `face` = police système choisie par l'utilisateur (prioritaire)."""
     font: str = ""
     flags: int = 0
     size: float = 12.0
@@ -165,11 +210,14 @@ class CStyle:
     bold: bool = False
     italic: bool = False
     family: str = "sans"
+    face: str = ""
+    underline: bool = False
+    highlight: tuple | None = None
 
     @property
     def original(self) -> bool:
-        """Vrai si on peut réutiliser la police d'origine (style gras / italique inchangé)."""
-        return bool(self.font) and style_of(self.font, self.flags)[1:] == (self.bold, self.italic)
+        """Vrai si on peut réutiliser la police d'origine (police et gras / italique inchangés)."""
+        return bool(self.font) and not self.face and style_of(self.font, self.flags)[1:] == (self.bold, self.italic)
 
 
 @dataclass
@@ -186,12 +234,24 @@ class Char:
 
 
 @dataclass
+class Unit:
+    """Paragraphe (ou ligne « rigide » : tableau, colonnes) à l'intérieur d'un bloc."""
+    lines: list        # indices dans TextBlock.lines
+    rigid: bool
+    x_first: float     # début de la 1re ligne (retrait)
+    x_rest: float      # début des lignes suivantes
+    right: float       # marge droite pour le retour à la ligne
+    pitch: float       # interligne
+
+
+@dataclass
 class TextBlock:
     rect: "fitz.Rect"
-    lines: list        # list[list[Char]]
-    styles: list       # list[CStyle]
+    lines: list        # list[list[Char]] (triés par x)
+    styles: list       # list[CStyle] (partagée par tous les blocs de la page)
     pitch: float       # interligne (pt)
     horizontal: bool = True
+    units: list = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -219,33 +279,257 @@ def _color_tuple(c: int) -> tuple:
     return (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
 
 
-def _build_block(b: dict) -> TextBlock | None:
+def _rstrip(line: list) -> list:
+    n = len(line)
+    while n and not line[n - 1].c.strip():
+        n -= 1
+    return line[:n]
+
+
+def _page_decorations(page) -> tuple[list, list]:
+    """Traits fins (soulignés) et rectangles de couleur (surlignage) dessinés sur la page."""
+    unders, fills = [], []
+    try:
+        if len(page.read_contents()) > 3_000_000:  # plans très lourds : on ne cherche pas
+            return unders, fills
+        for p in page.get_drawings():
+            r = fitz.Rect(p.get("rect"))
+            if r.width < 2:
+                continue
+            fill, stroke = p.get("fill"), p.get("color")
+            if r.height <= 1.8 and (fill or stroke):
+                unders.append(r)
+            elif fill and 3 < r.height < 60 and not all(v > 0.97 for v in fill[:3]):
+                fills.append((r, tuple(fill[:3])))
+    except Exception:
+        pass
+    return unders, fills
+
+
+class _UF:
+    def __init__(self, n):
+        self.p = list(range(n))
+
+    def find(self, a):
+        while self.p[a] != a:
+            self.p[a] = self.p[self.p[a]]
+            a = self.p[a]
+        return a
+
+    def union(self, a, b):
+        self.p[self.find(a)] = self.find(b)
+
+
+def build_blocks(page) -> list[TextBlock]:
+    """Regroupe le texte de la page en blocs par POSITION (et non par ordre dans le fichier),
+    pour qu'un paragraphe déjà modifié reste un seul bloc."""
+    d = page.get_text("rawdict", flags=_EXTRACT_FLAGS)
+    unders, fills = _page_decorations(page)
     styles: list = []
-    index: dict = {}
-    lines = []
-    horizontal = True
-    for l in b.get("lines", []):
-        d = l.get("dir", (1, 0))
-        if abs(d[1]) > 1e-3 or d[0] <= 0:
-            horizontal = False
-        chars = []
-        for sp in l["spans"]:
-            fam, bold, italic = style_of(sp["font"], sp["flags"])
-            st = CStyle(sp["font"], sp["flags"], round(sp["size"], 2), _color_tuple(sp["color"]), bold, italic, fam)
-            if st not in index:
-                index[st] = len(styles)
-                styles.append(st)
-            for ch in sp.get("chars", []):
-                chars.append(Char(ch["c"], ch["origin"][0], ch["origin"][1], fitz.Rect(ch["bbox"]), index[st]))
-        if any(ch.c.strip() for ch in chars):
-            lines.append(chars)
-    if not lines:
-        return None
-    ys = [line[0].y for line in lines]
-    pitches = [b2 - a for a, b2 in zip(ys, ys[1:]) if b2 - a > 1]
-    size = max((st.size for st in styles), default=12.0)
-    pitch = statistics.median(pitches) if pitches else size * 1.2
-    return TextBlock(fitz.Rect(b["bbox"]), lines, styles, pitch, horizontal)
+    sindex: dict = {}
+    frags = []  # (raw block idx, horizontal, [Char])
+    for bi, b in enumerate(d["blocks"]):
+        if b.get("type") != 0:
+            continue
+        for l in b.get("lines", []):
+            dx, dy = l.get("dir", (1, 0))
+            horizontal = abs(dy) < 1e-3 and dx > 0
+            chars = []
+            for sp in l["spans"]:
+                fam, bold, italic = style_of(sp["font"], sp["flags"])
+                base = CStyle(sp["font"], sp["flags"], round(sp["size"], 2), _color_tuple(sp["color"]),
+                              bold, italic, fam)
+                for ch in sp.get("chars", []):
+                    bb = fitz.Rect(ch["bbox"])
+                    ox, oy = ch["origin"]
+                    st = base
+                    if (unders or fills) and ch["c"].strip():
+                        cx = (bb.x0 + bb.x1) / 2
+                        ul = any(u.x0 <= cx <= u.x1 and oy - 1 <= u.y0 <= oy + 0.35 * base.size for u in unders)
+                        hl = next((c for r, c in fills if r.x0 <= cx <= r.x1 and r.y0 <= (bb.y0 + bb.y1) / 2 <= r.y1
+                                   and r.height <= 2.5 * base.size), None)
+                        if ul or hl:
+                            st = dataclasses.replace(base, underline=ul, highlight=hl)
+                    if st not in sindex:
+                        sindex[st] = len(styles)
+                        styles.append(st)
+                    chars.append(Char(ch["c"], ox, oy, bb, sindex[st]))
+            if any(c.c.strip() for c in chars):
+                frags.append((bi, horizontal, chars))
+    if not frags:
+        return []
+
+    def fsize(chars):
+        return max(styles[c.sid].size for c in chars if c.c.strip())
+
+    info = []
+    for bi, hz, chars in frags:
+        ink = [c for c in chars if c.c.strip()]
+        info.append({"y": statistics.median(c.y for c in ink), "x0": min(c.bbox.x0 for c in ink),
+                     "x1": max(c.bbox.x1 for c in ink), "size": fsize(chars)})
+
+    uf = _UF(len(frags))
+    by_raw: dict = {}
+    for i, (bi, hz, _) in enumerate(frags):
+        by_raw.setdefault((bi, hz), []).append(i)
+    for idxs in by_raw.values():
+        for i in idxs[1:]:
+            uf.union(i, idxs[0])
+    # même ligne de base et proches horizontalement -> même bloc (texte réécrit après coup)
+    order = sorted(range(len(frags)), key=lambda i: (info[i]["y"], info[i]["x0"]))
+    for a_pos, a in enumerate(order):
+        if not frags[a][1]:
+            continue
+        for b in order[a_pos + 1:]:
+            if info[b]["y"] - info[a]["y"] > 0.3 * info[a]["size"]:
+                break
+            if not frags[b][1]:
+                continue
+            s = max(info[a]["size"], info[b]["size"])
+            gap = max(info[a]["x0"], info[b]["x0"]) - min(info[a]["x1"], info[b]["x1"])
+            if gap < 1.2 * s:
+                uf.union(a, b)
+    # lignes qui se suivent (même colonne, même taille, interligne normal) -> même bloc
+    groups: dict = {}
+    for i in range(len(frags)):
+        groups.setdefault(uf.find(i), []).append(i)
+    gl = []
+    for root, idxs in groups.items():
+        if not all(frags[i][1] for i in idxs):
+            continue
+        ys = sorted({round(info[i]["y"], 1) for i in idxs})
+        pitches = [b - a for a, b in zip(ys, ys[1:]) if b - a > 1]
+        top = min(idxs, key=lambda i: info[i]["y"])
+        bot = max(idxs, key=lambda i: info[i]["y"])
+        gl.append({"root": root, "top": top, "bot": bot,
+                   "x0": min(info[i]["x0"] for i in idxs), "x1": max(info[i]["x1"] for i in idxs),
+                   "pitch": statistics.median(pitches) if pitches else None})
+    if len(gl) < 1500:
+        gl.sort(key=lambda g: info[g["top"]]["y"])
+        for i, A in enumerate(gl):
+            sa = info[A["bot"]]["size"]
+            limit = (A["pitch"] or 1.25 * sa) * 1.15
+            for B in gl[i + 1:]:
+                dy = info[B["top"]]["y"] - info[A["bot"]]["y"]
+                if dy > limit:
+                    if info[B["top"]]["y"] - info[A["bot"]]["y"] > 4 * limit:
+                        break
+                    continue
+                sb = info[B["top"]]["size"]
+                if dy > 0.3 * sa and 0.85 <= sb / sa <= 1.18 and abs(B["x0"] - A["x0"]) < 2 * sa \
+                        and B["x0"] < A["x1"]:
+                    uf.union(A["root"], B["root"])
+
+    final: dict = {}
+    for i in range(len(frags)):
+        final.setdefault(uf.find(i), []).append(i)
+    blocks = []
+    for idxs in final.values():
+        horizontal = all(frags[i][1] for i in idxs)
+        idxs.sort(key=lambda i: (info[i]["y"], info[i]["x0"]))
+        lines: list = []
+        line_y: list = []
+        for i in idxs:
+            if horizontal and lines and abs(info[i]["y"] - line_y[-1]) < 0.3 * info[i]["size"]:
+                lines[-1].extend(frags[i][2])
+            else:
+                lines.append(list(frags[i][2]))
+                line_y.append(info[i]["y"])
+        if horizontal:
+            for line in lines:
+                line.sort(key=lambda c: c.x)
+        rect = fitz.Rect()
+        for line in lines:
+            for c in line:
+                if c.c.strip():
+                    rect |= c.bbox
+        ys = [statistics.median(c.y for c in line if c.c.strip()) for line in lines]
+        pitches = [b - a for a, b in zip(ys, ys[1:]) if b - a > 1]
+        size = max(fsize(line) for line in lines)
+        pitch = statistics.median(pitches) if pitches else size * 1.2
+        blocks.append(TextBlock(rect, lines, styles, pitch, horizontal))
+    blocks.sort(key=lambda b: (round(b.rect.y0), b.rect.x0))
+    page_right = max((b.rect.x1 for b in blocks), default=page.rect.x1)
+    for b in blocks:
+        b.units = _segment(b, page_right)
+    return blocks
+
+
+def _segment(block: TextBlock, page_right: float) -> list[Unit]:
+    """Découpe un bloc en paragraphes (ou lignes rigides pour les tableaux / colonnes)."""
+    if not block.horizontal:
+        return []
+    st = block.styles
+    L = []
+    for line in block.lines:
+        ink = [c for c in line if c.c.strip()]
+        size = max(st[c.sid].size for c in ink)
+        gaps = [b.bbox.x0 - a.bbox.x1 for a, b in zip(ink, ink[1:])]
+        L.append({"x0": ink[0].x, "x1": ink[-1].bbox.x1, "y": ink[0].y, "size": size,
+                  "rigid": any(g > 1.5 * size for g in gaps), "first": ink[0].c})
+    col_left = min(l["x0"] for l in L)
+    col_right = max(l["x1"] for l in L)
+    units: list = []
+    cur: list = []
+    for i, l in enumerate(L):
+        new = not cur
+        if cur:
+            p = L[cur[-1]]
+            if p["rigid"] or l["rigid"] or l["y"] - p["y"] > 1.5 * block.pitch \
+                    or abs(l["size"] - p["size"]) > 0.15 * p["size"] \
+                    or p["x1"] < col_right - max(3 * p["size"], 0.12 * (col_right - col_left)) \
+                    or l["first"] in BULLETS:
+                new = True
+            elif len(cur) >= 2 and abs(l["x0"] - L[cur[1]]["x0"]) > l["size"]:
+                new = True
+        if new and cur:
+            units.append(cur)
+            cur = []
+        cur.append(i)
+    if cur:
+        units.append(cur)
+    out = []
+    multi = any(len(u) > 1 for u in units)
+    for u in units:
+        ls = [L[i] for i in u]
+        ys = [l["y"] for l in ls]
+        pitches = [b - a for a, b in zip(ys, ys[1:]) if b - a > 1]
+        pitch = statistics.median(pitches) if pitches else (block.pitch if len(block.lines) > 1 else 1.2 * ls[0]["size"])
+        if len(u) > 1:
+            right = max(col_right, max(l["x1"] for l in ls))
+        elif multi:
+            right = max(col_right, ls[0]["x1"])
+        else:
+            right = max(page_right, ls[0]["x1"])
+        out.append(Unit(u, ls[0]["rigid"], ls[0]["x0"], ls[1]["x0"] if len(ls) > 1 else ls[0]["x0"],
+                        right, pitch))
+    return out
+
+
+def unit_flat(block: TextBlock, unit: Unit) -> tuple[list, list]:
+    """Texte d'un paragraphe en une seule suite [(car, style)] (lignes jointes par une espace)
+    et, pour chaque élément, le Char d'origine (None pour une espace de jonction ajoutée)."""
+    seq, refs = [], []
+    for k, li in enumerate(unit.lines):
+        line = block.lines[li]
+        core = _rstrip(line)
+        for c in core:
+            seq.append((c.c, c.sid))
+            refs.append(c)
+        if k < len(unit.lines) - 1 and core and core[-1].c not in "-\u2010\u00ad":
+            trail = line[len(core)] if len(line) > len(core) else None
+            seq.append((" ", trail.sid if trail else core[-1].sid))
+            refs.append(trail)
+    return seq, refs
+
+
+def unit_starts(block: TextBlock, unit: Unit) -> list[int]:
+    starts, n = [], 0
+    for k, li in enumerate(unit.lines):
+        starts.append(n)
+        core = _rstrip(block.lines[li])
+        n += len(core) + (1 if k < len(unit.lines) - 1 and core and core[-1].c not in "-\u2010\u00ad" else 0)
+    return starts
 
 
 class History:
@@ -289,6 +573,7 @@ class PdfDoc:
     changed: set | None = field(default_factory=set)  # pages modifiées ; None = tout
     _blocks: dict = field(default_factory=dict)
     _embedded: dict = field(default_factory=dict)
+    _in_batch: bool = False
 
     # ---- ouverture / sauvegarde
     @classmethod
@@ -322,6 +607,9 @@ class PdfDoc:
 
     # ---- historique
     def _checkpoint(self) -> None:
+        if self._in_batch:  # dans un lot : un seul instantané au début
+            self.dirty = True
+            return
         self.history.push(self.snapshot())
         self.dirty = True
 
@@ -380,9 +668,7 @@ class PdfDoc:
     # ---- blocs de texte
     def text_blocks(self, pno: int) -> list[TextBlock]:
         if pno not in self._blocks:
-            d = self.doc[pno].get_text("rawdict", flags=_EXTRACT_FLAGS)
-            blocks = [_build_block(b) for b in d["blocks"] if b.get("type") == 0]
-            self._blocks[pno] = [b for b in blocks if b]
+            self._blocks[pno] = build_blocks(self.doc[pno])
         return self._blocks[pno]
 
     def block_at(self, pno: int, pt) -> TextBlock | None:
@@ -390,9 +676,42 @@ class PdfDoc:
         hits = [b for b in self.text_blocks(pno) if (b.rect + (-1, -1, 1, 1)).contains(p)]
         return min(hits, key=lambda b: b.rect.get_area()) if hits else None
 
+    def page_text(self, pno: int) -> str:
+        """Texte de la page, paragraphe par paragraphe (ordre visuel)."""
+        out = []
+        for b in self.text_blocks(pno):
+            if not b.units:
+                out.append(b.text)
+            for u in b.units:
+                out.append("".join(c for c, _ in unit_flat(b, u)[0]))
+        return "\n".join(out)
+
+    def paragraphs(self, block: TextBlock) -> list:
+        """Contenu éditable d'un bloc : un paragraphe par élément, [(car, id de style)]."""
+        return [unit_flat(block, u)[0] for u in block.units]
+
     def _require_upright(self, pno: int) -> None:
         if self.doc[pno].rotation:
             raise EditError("Remettez d'abord la page à 0° (bouton Pivoter) pour y éditer du texte ou des images.")
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Plusieurs modifications = une seule étape d'annulation (rétablie en cas d'erreur)."""
+        if self._in_batch:
+            yield
+            return
+        before = len(self.history.undo_stack)
+        self._checkpoint()
+        self._in_batch = True
+        try:
+            yield
+        except Exception:
+            self._in_batch = False
+            if len(self.history.undo_stack) > before:
+                self._restore(self.history.undo_stack.pop())
+            raise
+        finally:
+            self._in_batch = False
 
     # ---- polices
     def embedded_font(self, pno: int, font_name: str) -> FontChoice | None:
@@ -422,7 +741,7 @@ class PdfDoc:
             emb = self.embedded_font(pno, st.font)
             if emb:
                 return emb
-        return system_font(st.font, st.family, st.bold, st.italic)
+        return system_font(st.font, st.family, st.bold, st.italic, st.face)
 
     def char_font(self, pno: int, st: CStyle, c: str) -> FontChoice:
         """Police pour écrire le caractère c : d'origine si elle le contient, sinon équivalente."""
@@ -430,7 +749,7 @@ class PdfDoc:
             emb = self.embedded_font(pno, st.font)
             if emb and emb.font.has_glyph(ord(c)):
                 return emb
-        return system_font(st.font, st.family, st.bold, st.italic)
+        return system_font(st.font, st.family, st.bold, st.italic, st.face)
 
     def _glyph(self, pno: int, st: CStyle, c: str) -> tuple[FontChoice, str, float]:
         """(police, texte réellement écrit, largeur) pour un caractère."""
@@ -443,23 +762,44 @@ class PdfDoc:
 
     def _write_chars(self, page, pno: int, styles: list, placed, flows) -> None:
         """placed : [(x, y, c, sid)] à position fixe ; flows : [(x, y, [(c, sid)])] écrits à la suite."""
+        items = list(placed)
+        for x, y, chars in flows:
+            for c, sid in chars:
+                items.append((x, y, c, sid))
+                x += self._glyph(pno, styles[sid], c)[2]
+        runs_hl: dict = {}
+        runs_ul: dict = {}
         writers: dict = {}
-
-        def put(x, y, c, sid):
+        for x, y, c, sid in items:
             st = styles[sid]
             fc, t, w = self._glyph(pno, st, c)
+            if st.highlight:
+                r = fitz.Rect(x, y - 0.9 * st.size, x + w, y + 0.25 * st.size)
+                key = (round(y, 1), st.highlight)
+                lst = runs_hl.setdefault(key, [])
+                if lst and abs(lst[-1].x1 - r.x0) < 0.6:
+                    lst[-1] |= r
+                else:
+                    lst.append(r)
+            if st.underline:
+                key = (round(y, 1), st.color, round(st.size, 1))
+                lst = runs_ul.setdefault(key, [])
+                if lst and abs(lst[-1][1] - x) < 0.6:
+                    lst[-1][1] = x + w
+                else:
+                    lst.append([x, x + w])
             if t.strip():
                 tw = writers.setdefault(st.color, fitz.TextWriter(page.rect))
                 tw.append((x, y), t, font=fc.font, fontsize=st.size)
-            return x + w
-
-        for x, y, c, sid in placed:
-            put(x, y, c, sid)
-        for x, y, chars in flows:
-            for c, sid in chars:
-                x = put(x, y, c, sid)
+        for (_, color), rects in runs_hl.items():
+            for r in rects:
+                page.draw_rect(r, color=None, fill=color, width=0, overlay=True)
         for color, tw in writers.items():
             tw.write_text(page, color=color)
+        for (y, color, size), segs in runs_ul.items():
+            for x0, x1 in segs:
+                yy = y + 0.13 * size
+                page.draw_line((x0, yy), (x1, yy), color=color, width=max(0.5, 0.06 * size))
 
     @staticmethod
     def _redact_rect(ch: Char, full: bool = False) -> "fitz.Rect":
@@ -487,65 +827,10 @@ class PdfDoc:
         return any(found.get((ch.c, round(ch.x) + dx, round(ch.y) + dy), 0)
                    for dx in (-1, 0, 1) for dy in (-1, 0, 1))
 
-    # ---- édition
-    def apply_block_edit(self, pno: int, block: TextBlock, new_lines: list, styles: list,
-                         offset=(0.0, 0.0)) -> bool:
-        """Applique l'édition d'un bloc en ne touchant QUE les caractères modifiés.
-
-        new_lines : lignes de l'éditeur, chacune [(caractère, id de style)] ; les ids < len(block.styles)
-        sont ceux d'origine. Pour chaque ligne, le début et la fin communs sont laissés intacts ; seul
-        le milieu modifié est effacé puis réécrit (la fin de ligne est décalée si la largeur change).
-        offset : déplacement du bloc entier (tout est alors réécrit, positions relatives conservées).
-        Renvoie False si rien n'a changé."""
-        self._require_upright(pno)
-        if not block.horizontal:
-            raise EditError("Ce bloc contient du texte orienté (vertical ou incliné) : édition non prise en charge.")
-        dx, dy = offset
-        moved = abs(dx) > 0.01 or abs(dy) > 0.01
-        old = [[(ch.c, ch.sid) for ch in line] for line in block.lines]
-        if not moved and [list(l) for l in new_lines] == old:
-            return False
-
-        redact, keep, placed, flows = [], [], [], []
-        last_y = block.lines[-1][0].y
-        left = block.lines[0][0].x
-        for i in range(max(len(block.lines), len(new_lines))):
-            O = block.lines[i] if i < len(block.lines) else []
-            N = list(new_lines[i]) if i < len(new_lines) else []
-            k = 0
-            while k < min(len(O), len(N)) and (O[k].c, O[k].sid) == N[k]:
-                k += 1
-            m = 0
-            while m < min(len(O), len(N)) - k and (O[-1 - m].c, O[-1 - m].sid) == N[-1 - m]:
-                m += 1
-            P, X, T = O[:k], O[k:len(O) - m], O[len(O) - m:]
-            ins = N[k:len(N) - m]
-            if not moved and not X and not ins:
-                continue
-            if k < len(O):
-                sx, sy = O[k].x, O[k].y
-            elif k > 0:
-                sx, sy = O[k - 1].x + O[k - 1].adv, O[k - 1].y
-            elif O:
-                sx, sy = O[0].x, O[0].y
-            else:  # nouvelle ligne sous le bloc
-                sx, sy = left, last_y + block.pitch * (i - len(block.lines) + 1)
-            delta = (sx + self._width(pno, styles, ins)) - T[0].x if T else 0.0
-            shift_tail = bool(T) and (moved or abs(delta) > 0.05)
-            redact += X + (T if shift_tail else []) + (P if moved else [])
-            keep += ([] if moved else P) + ([] if shift_tail else T)
-            if moved:
-                placed += [(ch.x + dx, ch.y + dy, ch.c, ch.sid) for ch in P]
-            if ins:
-                flows.append((sx + dx, sy + dy, ins))
-            if shift_tail:
-                placed += [(ch.x + delta + dx, ch.y + dy, ch.c, ch.sid) for ch in T]
-        if not (redact or placed or flows):
-            return False
-
+    def _erase_chars(self, pno: int, chars: list, styles: list) -> None:
+        """Efface précisément ces caractères (et leur soulignement / surlignage)."""
         page = self.doc[pno]
-        self._checkpoint()
-        ink = [ch for ch in redact if ch.c.strip()]
+        ink = [ch for ch in chars if ch.c.strip()]
         for full in (False, True):  # 2e passe (zone complète) seulement pour ce qui a résisté
             if not ink:
                 break
@@ -555,6 +840,86 @@ class PdfDoc:
                                   graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
             found = self._page_chars(pno)
             ink = [ch for ch in ink if self._present(found, ch)]
+        deco = []
+        for ch in chars:
+            st = styles[ch.sid] if ch.sid < len(styles) else None
+            if st and (st.underline or st.highlight):
+                r = fitz.Rect(ch.bbox.x0 - 0.6, ch.y - 0.95 * st.size, ch.bbox.x1 + 0.6, ch.y + 0.35 * st.size)
+                if deco and abs(deco[-1].y0 - r.y0) < 0.5 and r.x0 <= deco[-1].x1 + 0.5:
+                    deco[-1] |= r
+                else:
+                    deco.append(r)
+        if deco:  # trait / fond supprimés seulement s'ils sont entièrement sous le texte effacé
+            for r in deco:
+                page.add_redact_annot(r, fill=False, cross_out=False)
+            kw = dict(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+                      graphics=getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1))
+            try:
+                page.apply_redactions(text=getattr(fitz, "PDF_REDACT_TEXT_NONE", 1), **kw)
+            except TypeError:
+                page.apply_redactions(**kw)
+
+    # ---- édition d'un bloc
+    def apply_lines(self, pno: int, block: TextBlock, targets: list, styles: list, offset=(0.0, 0.0)) -> bool:
+        """Applique le nouvel état des lignes d'un bloc en ne touchant QUE ce qui change.
+
+        targets : [(indice de l'ancienne ligne ou None, x de départ, y de base, [(car, style)])].
+        Pour une ligne qui garde sa place, début et fin communs restent intacts ; seul le milieu
+        modifié est effacé puis réécrit (la fin est décalée si la largeur change). Les anciennes
+        lignes absentes de targets sont effacées. offset : déplacement de tout le bloc."""
+        self._require_upright(pno)
+        if not block.horizontal:
+            raise EditError("Ce bloc contient du texte orienté (vertical ou incliné) : édition non prise en charge.")
+        dx, dy = offset
+        moved = abs(dx) > 0.01 or abs(dy) > 0.01
+        redact, keep, placed, flows = [], [], [], []
+        used = set()
+        for li, tx, ty, new in targets:
+            N = list(new)
+            while N and not N[-1][0].strip():
+                N.pop()
+            if li is None:
+                if N:
+                    flows.append((tx + dx, ty + dy, N))
+                continue
+            used.add(li)
+            O = _rstrip(block.lines[li])
+            if not O:
+                if N:
+                    flows.append((tx + dx, ty + dy, N))
+                continue
+            ly = ty - O[0].y  # la ligne change de hauteur (paragraphe qui s'allonge / raccourcit)
+            shift = moved or abs(ly) > 0.05
+            k = 0
+            while k < min(len(O), len(N)) and (O[k].c, O[k].sid) == N[k]:
+                k += 1
+            m = 0
+            while m < min(len(O), len(N)) - k and (O[-1 - m].c, O[-1 - m].sid) == N[-1 - m]:
+                m += 1
+            P, X, T = O[:k], O[k:len(O) - m], O[len(O) - m:]
+            ins = N[k:len(N) - m]
+            if not shift and not X and not ins:
+                continue
+            sx = O[k].x if k < len(O) else O[k - 1].x + O[k - 1].adv
+            sy = O[0].y
+            delta = (sx + self._width(pno, styles, ins)) - T[0].x if T else 0.0
+            shift_tail = bool(T) and (shift or abs(delta) > 0.05)
+            redact += X + (T if shift_tail else []) + (P if shift else [])
+            keep += ([] if shift else P) + ([] if shift_tail else T)
+            if shift:
+                placed += [(ch.x + dx, ch.y + ly + dy, ch.c, ch.sid) for ch in P]
+            if ins:
+                flows.append((sx + dx, sy + ly + dy, ins))
+            if shift_tail:
+                placed += [(ch.x + delta + dx, ch.y + ly + dy, ch.c, ch.sid) for ch in T]
+        for li, line in enumerate(block.lines):
+            if li not in used:
+                redact += _rstrip(line)
+        if not (redact or placed or flows):
+            return False
+        page = self.doc[pno]
+        self._checkpoint()
+        self._erase_chars(pno, redact, styles)
         found = self._page_chars(pno)
         for ch in keep:  # un voisin emporté par l'effacement est réécrit à l'identique
             if ch.c.strip() and not self._present(found, ch):
@@ -563,54 +928,259 @@ class PdfDoc:
         self._touch(pno)
         return True
 
+    def _take_line(self, pno: int, styles: list, seq: list, pos: int, width: float) -> tuple[list, int]:
+        """Remplit une ligne (coupure aux espaces, comme Word). Renvoie (ligne, position suivante)."""
+        line, w, n = [], 0.0, len(seq)
+        while pos < n:
+            j = pos
+            while j < n and seq[j][0] == " ":
+                j += 1
+            k = j
+            while k < n and seq[k][0] != " ":
+                k += 1
+            spaces, word = seq[pos:j], seq[j:k]
+            ws = self._width(pno, styles, spaces)
+            ww = self._width(pno, styles, word)
+            if line and w + ws + ww > width + 0.5:
+                break
+            if not line and ww > width + 0.5:  # mot plus large que la colonne : coupé
+                for c in spaces + word:
+                    cw = self._width(pno, styles, [c])
+                    if line and w + cw > width + 0.5:
+                        return line, pos
+                    line.append(c)
+                    w += cw
+                    pos += 1
+                return line, pos
+            line += spaces + word
+            w += ws + ww
+            pos = k
+        while pos < n and seq[pos][0] == " ":
+            pos += 1
+        return line, pos
+
+    def _reflow_unit(self, pno: int, block: TextBlock, u: Unit, new: list, styles: list, dy: float):
+        """Nouvelles lignes d'un paragraphe modifié : lignes avant la modification inchangées,
+        retour à la ligne à partir de la ligne modifiée, puis reprise des lignes d'origine dès
+        que le texte se recale. Renvoie (targets, nombre de lignes)."""
+        lines = [block.lines[li] for li in u.lines]
+        ys = [_rstrip(l)[0].y for l in lines]
+
+        def geom(k):
+            y = ys[k] if k < len(ys) else ys[-1] + (k - len(ys) + 1) * u.pitch
+            return (u.x_first if k == 0 else u.x_rest), y + dy
+
+        def verbatim():
+            return [(li, *geom(k), [(c.c, c.sid) for c in block.lines[li]]) for k, li in enumerate(u.lines)]
+
+        if u.rigid:
+            return [(u.lines[0], *geom(0), new)], 1
+        old, _ = unit_flat(block, u)
+        if new == old:
+            return verbatim(), len(lines)
+        starts = unit_starts(block, u)
+        p = 0
+        while p < min(len(old), len(new)) and old[p] == new[p]:
+            p += 1
+        q = 0
+        while q < min(len(old), len(new)) - p and old[-1 - q] == new[-1 - q]:
+            q += 1
+        L = max(k for k, s in enumerate(starts) if s <= p)
+        diff = len(new) - len(old)
+        out = [(u.lines[k], [(c.c, c.sid) for c in lines[k]]) for k in range(L)]
+        def mapped(s):  # position d'origine -> position dans le nouveau texte (hors zone modifiée)
+            if s <= p:
+                return s
+            if s >= len(old) - q:
+                return s + diff
+            return None
+
+        pos, k = starts[L], L
+        while pos < len(new):
+            if k > L and pos >= len(new) - q and (pos - diff) in starts:
+                m = starts.index(pos - diff)
+                out += [(None, [(c.c, c.sid) for c in lines[t]]) for t in range(m, len(lines))]
+                break
+            width = u.right - (u.x_first if k == 0 else u.x_rest)
+            line, npos = self._take_line(pno, styles, new, pos, width)
+            end = mapped(starts[k + 1]) if k + 1 < len(starts) else (len(new) if k == len(starts) - 1 else None)
+            if end is not None and end > pos:
+                cand = new[pos:end]
+                while cand and cand[-1][0] == " ":
+                    cand = cand[:-1]
+                if cand and self._width(pno, styles, cand) <= width + 0.5:
+                    _, strict = self._take_line(pno, styles, new, pos, width - 1.5)
+                    if strict <= end:  # la coupure d'origine tient : on la garde (rien ne bouge)
+                        line, npos = cand, end
+                        while npos < len(new) and new[npos][0] == " ":
+                            npos += 1
+            if not line:
+                break
+            out.append((None, line))
+            pos, k = npos, k + 1
+        targets = []
+        for k, (_, chars) in enumerate(out):
+            li = u.lines[k] if k < len(u.lines) else None
+            targets.append((li, *geom(k), chars))
+        return targets, len(out)
+
+    def edit_block(self, pno: int, block: TextBlock, new_paras: list, styles: list, offset=(0.0, 0.0)) -> bool:
+        """Édition « façon Word » d'un bloc : new_paras = paragraphes de l'éditeur, chacun
+        [(car, id de style)] (ids < len(block.styles) = styles d'origine). Seul le paragraphe
+        modifié se réorganise ; s'il gagne ou perd des lignes, les paragraphes suivants DU MÊME
+        BLOC suivent. Le reste de la page ne bouge pas. Renvoie False si rien n'a changé."""
+        if not block.horizontal or not block.units:
+            raise EditError("Ce bloc contient du texte orienté (vertical ou incliné) : édition non prise en charge.")
+        units = block.units
+        old = [unit_flat(block, u)[0] for u in units]
+        new = [list(p) for p in new_paras]
+        if new == old and not (abs(offset[0]) > 0.01 or abs(offset[1]) > 0.01):
+            return False
+        a = 0
+        while a < min(len(old), len(new)) and old[a] == new[a]:
+            a += 1
+        b = 0
+        while b < min(len(old), len(new)) - a and old[-1 - b] == new[-1 - b]:
+            b += 1
+        targets, shift = [], 0.0
+
+        def keep_unit(u, d):
+            return [(li, u.x_first if k == 0 else u.x_rest, _rstrip(block.lines[li])[0].y + d,
+                     [(c.c, c.sid) for c in block.lines[li]]) for k, li in enumerate(u.lines)]
+
+        for u in units[:a]:
+            targets += keep_unit(u, 0.0)
+        mid_old, mid_new = units[a:len(units) - b], new[a:len(new) - b]
+        last_y = targets[-1][2] if targets else None
+        ref = units[a - 1] if a else units[0]
+        for j in range(max(len(mid_old), len(mid_new))):
+            if j < len(mid_old) and j < len(mid_new):
+                u = mid_old[j]
+                t, n = self._reflow_unit(pno, block, u, mid_new[j], styles, shift)
+                targets += t
+                shift += (n - len(u.lines)) * u.pitch
+                ref = u
+            elif j < len(mid_new):  # paragraphe ajouté (Entrée) : sous le précédent
+                u = ref
+                y = (targets[-1][2] if targets else (last_y if last_y is not None else
+                     _rstrip(block.lines[u.lines[0]])[0].y - u.pitch)) + u.pitch
+                pos, k, seq = 0, 0, mid_new[j]
+                while pos < len(seq) or k == 0:
+                    line, pos = self._take_line(pno, styles, seq, pos, u.right - u.x_rest)
+                    targets.append((None, u.x_rest, y + k * u.pitch, line))
+                    k += 1
+                    if not line:
+                        break
+                shift += k * u.pitch
+            else:  # paragraphe supprimé
+                shift -= len(mid_old[j].lines) * mid_old[j].pitch
+        for u in units[len(units) - b:]:
+            targets += keep_unit(u, shift)
+        return self.apply_lines(pno, block, targets, styles, offset)
+
+    # ---- compatibilité / raccourcis
+    def apply_block_edit(self, pno: int, block: TextBlock, new_lines: list, styles: list,
+                         offset=(0.0, 0.0)) -> bool:
+        """Édition ligne par ligne, sans retour à la ligne (chaque ligne garde sa place)."""
+        targets = []
+        last = _rstrip(block.lines[-1])[0]
+        for i, line in enumerate(new_lines):
+            if i < len(block.lines):
+                O = _rstrip(block.lines[i])
+                targets.append((i, O[0].x, O[0].y, list(line)))
+            else:
+                targets.append((None, _rstrip(block.lines[0])[0].x,
+                                last.y + block.pitch * (i - len(block.lines) + 1), list(line)))
+        return self.apply_lines(pno, block, targets, styles, offset)
+
+    def replace_text(self, pno: int, block: TextBlock, new_text: str, offset=(0.0, 0.0)) -> bool:
+        """Remplace le texte d'un bloc (un paragraphe par ligne de new_text) ; chaque caractère
+        garde le style de celui qu'il remplace."""
+        old = self.paragraphs(block)
+        paras = []
+        for i, para in enumerate(new_text.split("\n")):
+            o = old[min(i, len(old) - 1)] or [(" ", block.lines[0][0].sid)]
+            paras.append([(c, o[min(j, len(o) - 1)][1]) for j, c in enumerate(para)])
+        return self.edit_block(pno, block, paras, list(block.styles), offset)
+
+    # ---- rechercher / remplacer
+    def find(self, needle: str, case: bool = False, pages=None) -> list:
+        """Occurrences : [(page, n° bloc, n° paragraphe, début, fin, [rects])] dans l'ordre de lecture."""
+        if not needle:
+            return []
+        want = needle if case else needle.lower()
+        out = []
+        for pno in (pages if pages is not None else range(self.page_count)):
+            for bi, b in enumerate(self.text_blocks(pno)):
+                for ui, u in enumerate(b.units):
+                    seq, refs = unit_flat(b, u)
+                    text = "".join(c for c, _ in seq)
+                    hay = text if case else text.lower()
+                    i = hay.find(want)
+                    while i >= 0:
+                        rects: list = []
+                        for r in refs[i:i + len(needle)]:
+                            if r is None or not r.c.strip():
+                                continue
+                            if rects and abs(rects[-1].y1 - r.bbox.y1) < 1:
+                                rects[-1] |= r.bbox
+                            else:
+                                rects.append(fitz.Rect(r.bbox))
+                        out.append((pno, bi, ui, i, i + len(needle), rects))
+                        i = hay.find(want, i + max(1, len(needle)))
+        return out
+
+    def _replaced(self, block: TextBlock, matches: list, repl: str) -> list:
+        paras = self.paragraphs(block)
+        for _, _, ui, s, e, _ in sorted(matches, key=lambda m: (m[2], -m[3])):
+            para = paras[ui]
+            sid = para[s][1] if s < len(para) else para[-1][1]
+            paras[ui] = para[:s] + [(c, sid) for c in repl] + para[e:]
+        return paras
+
+    def replace_match(self, match, repl: str) -> None:
+        pno, bi = match[0], match[1]
+        block = self.text_blocks(pno)[bi]
+        self.edit_block(pno, block, self._replaced(block, [match], repl), list(block.styles))
+
+    def replace_all(self, needle: str, repl: str, case: bool = False) -> int:
+        """Remplace toutes les occurrences (une seule étape d'annulation). Renvoie le nombre."""
+        matches = self.find(needle, case)
+        if not matches:
+            return 0
+        with self.batch():
+            by_page: dict = {}
+            for m in matches:
+                by_page.setdefault(m[0], {}).setdefault(m[1], []).append(m)
+            for pno, blocks in by_page.items():
+                snapshot = list(self.text_blocks(pno))  # positions d'origine pour toute la page
+                for bi, ms in blocks.items():
+                    block = snapshot[bi]
+                    self.edit_block(pno, block, self._replaced(block, ms, repl), list(block.styles))
+        return len(matches)
+
+    # ---- texte ajouté (zone de texte)
     def layout_box(self, pno: int, paras: list, styles: list, rect):
         """Met en page du texte riche dans une boîte (retour à la ligne aux espaces).
         Renvoie ([(x, y, c, sid)], hauteur utilisée)."""
         rect = fitz.Rect(rect)
-        out, top, last_size = [], rect.y0, 12.0
-
-        def words(para):
-            ws, w = [], []
-            for c, sid in para:
-                w.append((c, sid))
-                if c == " ":
-                    ws.append(w)
-                    w = []
-            if w:
-                ws.append(w)
-            return ws
-
+        out, top = [], rect.y0
         for para in paras:
-            lines, cur, curw = [], [], 0.0
-            for w in words(para):
-                ww = self._width(pno, styles, w)
-                core_w = self._width(pno, styles, [x for x in w if x[0] != " "])
-                if cur and curw + core_w > rect.width:
-                    lines.append(cur)
-                    cur, curw = [], 0.0
-                if ww <= rect.width or not w:
-                    cur += w
-                    curw += ww
-                    continue
-                for c, sid in w:  # mot plus large que la boîte : coupé
-                    cw = self._width(pno, styles, [(c, sid)])
-                    if cur and curw + cw > rect.width:
-                        lines.append(cur)
-                        cur, curw = [], 0.0
-                    cur.append((c, sid))
-                    curw += cw
-            lines.append(cur)
-            for line in lines:
-                sizes = [styles[sid].size for _, sid in line] or [last_size]
-                last_size = sizes[-1]
+            pos, first = 0, True
+            while pos < len(para) or first:
+                line, pos = self._take_line(pno, styles, para, pos, rect.width)
+                sizes = [styles[sid].size for _, sid in line] or [styles[para[0][1]].size if para else 12.0]
                 asc = max([self._glyph(pno, styles[sid], c)[0].font.ascender * styles[sid].size
-                           for c, sid in line] or [0.9 * last_size])
+                           for c, sid in line] or [0.9 * max(sizes)])
                 base = top + asc
                 x = rect.x0
                 for c, sid in line:
                     out.append((x, base, c, sid))
-                    x += self._width(pno, styles, [(c, sid)])
+                    x += self._glyph(pno, styles[sid], c)[2]
                 top += 1.2 * max(sizes)
+                first = False
+                if not line:
+                    break
         return out, top - rect.y0
 
     def box_fits(self, pno: int, paras: list, styles: list, rect) -> bool:
@@ -630,19 +1200,10 @@ class PdfDoc:
         self._write_chars(self.doc[pno], pno, styles, placed, [])
         self._touch(pno)
 
-    # ---- raccourcis (texte brut)
     def add_text(self, pno: int, rect, text: str, size: float = 12, color=(0, 0, 0),
                  family: str = "sans", bold: bool = False, italic: bool = False) -> None:
         st = [CStyle("", 0, size, tuple(color), bold, italic, family)]
         self.add_rich_text(pno, rect, [[(c, 0) for c in line] for line in text.split("\n")], st)
-
-    def replace_text(self, pno: int, block: TextBlock, new_text: str, offset=(0.0, 0.0)) -> bool:
-        """Remplace le texte d'un bloc ; chaque caractère garde le style de celui qu'il remplace."""
-        lines = []
-        for i, line in enumerate(new_text.split("\n")):
-            o = block.lines[min(i, len(block.lines) - 1)]
-            lines.append([(c, o[min(j, len(o) - 1)].sid) for j, c in enumerate(line)])
-        return self.apply_block_edit(pno, block, lines, list(block.styles), offset)
 
     def highlight(self, pno: int, rect, color=(1, 0.92, 0.2)) -> bool:
         page = self.doc[pno]
@@ -711,6 +1272,14 @@ class PdfDoc:
         self._checkpoint()
         self.doc.select(order)
         self._touch_all()
+
+    def insert_blank(self, after: int) -> int:
+        """Insère une page blanche (même format que la page `after`) juste après. Renvoie son n°."""
+        r = self.doc[after].rect if self.page_count else fitz.Rect(0, 0, 595, 842)
+        self._checkpoint()
+        self.doc.new_page(after + 1, width=r.width, height=r.height)
+        self._touch_all()
+        return after + 1
 
     def merge(self, other_path: str) -> int:
         other = fitz.open(other_path)
