@@ -7,3 +7,4 @@ dist/
 *.spec
 *.tmp
 .pytest_cache/
+shots/
