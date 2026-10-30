@@ -32,7 +32,8 @@ def chars(pdf, pno=0):
         for l in b.get("lines", []):
             for sp in l["spans"]:
                 for ch in sp.get("chars", []):
-                    out.add((ch["c"], round(ch["origin"][0], 1), round(ch["origin"][1], 1)))
+                    if ch["c"].strip():  # les espaces sont déduites par le lecteur, pas comparées
+                        out.add((ch["c"], round(ch["origin"][0], 1), round(ch["origin"][1], 1)))
     return out
 
 

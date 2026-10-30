@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QMenu, QMessageBox, QPushButton, QScrollArea, QSlider, QTabWidget, QTextEdit,
                                QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
-from .core import OVERFLOW, CStyle, EditError, PdfDoc, available_faces, fitz
+from .core import OVERFLOW, CStyle, EditError, PdfDoc, available_faces, char_index_at, fitz
 
 APP = "PDF Édit"
 MARGIN, GAP, CACHE_PAGES = 18, 14, 14
@@ -355,10 +355,11 @@ class TextFrame(QWidget):
         self.chip.deleteLater()
         self.deleteLater()
 
-    def place_cursor(self, canvas_pos: QPoint) -> None:
-        """Place le curseur à l'endroit cliqué (comme dans Word)."""
-        vp = self.edit.viewport().mapFrom(self.canvas, canvas_pos)
-        self.edit.setTextCursor(self.edit.cursorForPosition(vp))
+    def set_position(self, pos: int) -> None:
+        """Place le curseur (là où l'on a cliqué, comme dans Word)."""
+        c = self.edit.textCursor()
+        c.setPosition(max(0, min(pos, self.edit.document().characterCount() - 1)))
+        self.edit.setTextCursor(c)
         self.formatChanged.emit()
 
     # ---- contrôle
@@ -838,7 +839,7 @@ class Canvas(QWidget):
             return False
         self._edit_block(pno, block)
         if self.frame:
-            self.frame.place_cursor(click_pos if click_pos is not None else self.to_canvas(pno, *pt))
+            self.frame.set_position(char_index_at(block, pt))
         return True
 
     def _open_frame(self, fr: TextFrame, size: float) -> TextFrame:

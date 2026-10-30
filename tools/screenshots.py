@@ -20,6 +20,17 @@ out = sys.argv[1] if len(sys.argv) > 1 else "shots"
 os.makedirs(out, exist_ok=True)
 pdf_path = make_sample(os.path.join(out, "exemple.pdf"))
 
+# diagnostic des polices du PDF d'exemple
+from pdfedit.core import PdfDoc  # noqa: E402
+
+with open(os.path.join(out, "polices.txt"), "w", encoding="utf-8") as fh:
+    d = PdfDoc.open(pdf_path)
+    fh.write(repr(d.doc[0].get_fonts()) + "\n")
+    for b in d.text_blocks(0):
+        st = b.main_style
+        fc = d.display_font(0, st)
+        fh.write(f"{st.font!r} flags={st.flags} fam={st.family} -> {fc.label} emb={fc.original}\n")
+
 app = QApplication.instance() or QApplication([])
 win = MainWindow()
 win.resize(1400, 900)

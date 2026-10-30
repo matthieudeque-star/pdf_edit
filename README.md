@@ -13,37 +13,43 @@ Prérequis : Python 3.10 ou plus récent.
   python run.py [fichier.pdf]
   ```
 
-## Utilisation
+## Utilisation (comme dans Word)
 
-| Outil | Raccourci | Ce que ça fait |
-|---|---|---|
-| Éditer le texte | Ctrl+1 | Les blocs de texte sont entourés en pointillés. Cliquer un bloc ouvre l'éditeur : chaque caractère garde sa police, sa taille et sa couleur. **Seul ce que vous modifiez change dans le PDF** : le reste de la ligne, les autres lignes et la mise en page ne bougent pas. Gras (G), italique (I), couleur et taille s'appliquent **uniquement à la sélection** (surlignée en bleu), ou au texte tapé ensuite s'il n'y a pas de sélection. « ✥ Déplacer » déplace tout le bloc. ✓ / Ctrl+Entrée / clic ailleurs = valider, Échap = annuler. |
-| Ajouter du texte | Ctrl+2 | Clic (boîte d'une ligne) ou glisser (boîte sur mesure), puis taper. Boîte redimensionnable (poignées) et déplaçable, retour à la ligne automatique, mise en forme sur la sélection comme ci-dessus. |
-| Surligner | Ctrl+3 | Glisser sur le texte. |
-| Rectangle | Ctrl+4 | Glisser pour dessiner. |
-| Gomme | Ctrl+5 | Glisser : le texte sous la zone est réellement supprimé. |
-| Image | Ctrl+6 | Glisser la zone, choisir l'image. |
+**Modifier du texte** : cliquez dans n'importe quel texte. Un éditeur se pose exactement sur le paragraphe (même police, taille, interligne, retrait et largeur) et le curseur se place là où vous avez cliqué. Tapez, effacez, sélectionnez comme dans Word. Clic en dehors = valider, Échap = annuler.
 
-Autres : Ctrl+O / Ctrl+S / Ctrl+Shift+S, Ctrl+Z / Ctrl+Y (annuler / rétablir), Ctrl+molette ou Ctrl+= / Ctrl+- (zoom), Ctrl+0 (ajuster à la largeur), Ctrl+F puis F3 / Maj+F3 (recherche), glisser-déposer d'un PDF dans la fenêtre.
+- Seul le paragraphe modifié change. Si une ligne devient trop longue, les mots glissent sur les lignes suivantes (ou remontent si vous supprimez du texte), exactement comme Word, mais uniquement dans ce paragraphe : les lignes avant votre modification et le reste de la page ne bougent pas.
+- Entrée crée un nouveau paragraphe, placé sous le précédent.
+- « ✥ Déplacer » (en haut à droite de l'éditeur) déplace tout le bloc.
 
-Pages (panneau de gauche) : glisser les miniatures pour réordonner, pivoter, dupliquer, supprimer, extraire, fusionner un autre PDF.
+**Ruban**
+
+| Onglet | Contenu |
+|---|---|
+| Fichier | Nouveau, Ouvrir, Enregistrer, Enregistrer sous |
+| Accueil | Coller / Couper / Copier · Police, taille, A⁺ / A⁻, **G** *I* <u>S</u>, couleur de police, surbrillance · Rechercher, Remplacer |
+| Insertion | Zone de texte, Image, Rectangle, Surligneur, Gomme |
+| Pages | Pivoter, Dupliquer, Page blanche, Supprimer, Fusionner un PDF, Extraire |
+| Affichage | Zoom, 100 %, Largeur de page, Page entière, afficher les zones de texte |
+
+La mise en forme s'applique à la **sélection** (ou au texte que vous tapez ensuite). Le ruban affiche toujours le style du texte sous le curseur.
+
+**Raccourcis** : Ctrl+G (ou Ctrl+B) gras, Ctrl+I italique, Ctrl+U souligné, Ctrl+Maj+> / Ctrl+< taille, Ctrl+F rechercher, Ctrl+H remplacer, Ctrl+Z / Ctrl+Y (pendant la saisie : annule la frappe), Ctrl+S, F12 enregistrer sous, Ctrl+N, Ctrl+O, Ctrl+molette zoom. Double-clic dans une zone vide = nouvelle zone de texte.
+
+**Pages** : panneau Navigation à gauche, glisser les miniatures pour réordonner, clic droit pour les actions.
 
 ## Fluidité
 
 Rendu uniquement des pages visibles, cache de 14 pages, préchargement des pages voisines, rendu adapté aux écrans HiDPI, miniatures générées en arrière-plan par petits lots.
 
-## Limites connues (honnêtes)
+## Limites connues
 
-Un PDF ne contient pas de paragraphes, seulement des caractères positionnés : l'édition se fait **par bloc de texte**.
+Un PDF ne contient pas de paragraphes, seulement des caractères positionnés : PDF Édit les reconstitue d'après leur position.
 
-- Le texte modifié réutilise la **police intégrée au PDF** quand elle contient tous les caractères tapés (un PDF n'embarque souvent que les lettres déjà utilisées). Sinon, ou si on change le gras / l'italique, la police système équivalente est utilisée (Calibri, Arial, Times New Roman, Verdana, Georgia, Segoe UI, Courier New…), puis Arial / Times / Courier par défaut. La barre de la boîte indique laquelle.
-- Les polices sont insérées en Unicode : apostrophes typographiques, guillemets « », tirets, points de suspension, espaces insécables, œ, € sont conservés. Un caractère vraiment absent de la police est remplacé par son équivalent le plus proche.
-- Édition d'un bloc : chaque ligne reste à sa place, sans redistribution du paragraphe. Pour chaque ligne, seuls les caractères entre le premier et le dernier changement sont effacés et réécrits ; si la largeur change, la fin de la ligne est décalée d'autant (elle peut alors dépasser la marge, comme dans un PDF). Une ligne ajoutée (Entrée) se place sous le bloc avec le même interligne.
-- Texte ajouté (Ctrl+2) : la boîte n'est jamais agrandie automatiquement ; si le texte déborde, elle passe au rouge et la validation est refusée tant qu'on ne l'a pas agrandie.
-- Pendant la saisie, un texte trop petit à l'écran déclenche un zoom automatique, et un texte de couleur claire est affiché en foncé (sa vraie couleur est conservée dans le PDF).
-- PDF scannés (images) : pas d'OCR, utiliser « Ajouter du texte » ou la gomme.
-- Texte, ajout de texte et images sur une page pivotée : refusé (remettre la page à 0°).
-- Colonnes et tableaux complexes : chaque cellule/colonne est un bloc distinct.
+- Texte ajouté : police d'origine du PDF si elle contient les caractères tapés (un PDF n'embarque souvent que les lettres utilisées), sinon police Windows équivalente (Calibri, Arial, Times New Roman…). La liste des polices du ruban ne montre que les polices installées utilisables.
+- Les lignes réorganisées sont écrites alignées à gauche (un paragraphe justifié perd la justification sur les lignes modifiées).
+- Si un paragraphe gagne une ligne, elle s'ajoute dessous dans le même bloc ; le contenu situé plus bas sur la page n'est pas poussé (il peut y avoir chevauchement).
+- Tableaux et colonnes : chaque ligne est éditée en place, sans retour à la ligne.
+- PDF scannés (images) : pas d'OCR. Texte vertical ou incliné et pages pivotées : non éditables.
 
 ## Tests
 
@@ -51,6 +57,8 @@ Un PDF ne contient pas de paragraphes, seulement des caractères positionnés : 
 pip install pytest
 python -m pytest
 ```
+
+Les tests tournent aussi automatiquement sur GitHub (Windows et Linux) à chaque modification, avec des captures d'écran de l'appli publiées sur les branches `ci-Windows` et `ci-Linux`.
 
 ## Créer un .exe (Windows)
 

@@ -81,9 +81,12 @@ def test_ribbon_formats_selection_only(win):
     assert st.underline and st.color == (1.0, 0.0, 0.0)
     assert win.actions["underline"].isChecked()
     assert c.close_editor(True)
-    b = next(b for b in win.pdf.text_blocks(0) if "mardi" in b.text)
-    styled = {ch.c: b.styles[ch.sid] for line in b.lines for ch in line if ch.c in "mardi"}
-    assert styled["m"].underline
+    m = win.pdf.find("mardi")[0]
+    b = win.pdf.text_blocks(0)[m[1]]
+    from pdfedit.core import unit_flat
+    seq, refs = unit_flat(b, b.units[m[2]])
+    assert all(b.styles[sid].underline for _, sid in seq[m[3]:m[4]])
+    assert not b.styles[seq[0][1]].underline
 
 
 def test_text_box_and_find_replace(win):

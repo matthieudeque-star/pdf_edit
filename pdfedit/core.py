@@ -114,6 +114,8 @@ def style_of(font_name: str, flags: int) -> tuple[str, bool, bool]:
     italic = bool(flags & 2) or any(k in n for k in ("italic", "oblique"))
     if flags & 8 or any(k in n for k in ("courier", "mono", "consolas")):
         fam = "mono"
+    elif "sans" in n or any(k in n for k in ("arial", "helvetica", "calibri", "verdana", "segoe", "tahoma")):
+        fam = "sans"
     elif flags & 4 or any(k in n for k in ("times", "serif", "georgia", "garamond", "cambria")):
         fam = "serif"
     else:
@@ -473,6 +475,9 @@ def _segment(block: TextBlock, page_right: float) -> list[Unit]:
                   "fw": (first_word[-1].bbox.x1 - first_word[0].x) if first_word else 0.0})
     col_left = min(l["x0"] for l in L)
     col_right = max(l["x1"] for l in L)
+    near = sum(1 for l in L[:-1] if l["x1"] >= col_right - 0.03 * (col_right - col_left) - 2)
+    if not (len(L) >= 3 and near >= 2):  # peu d'indices d'une colonne : marge droite de la page
+        col_right = max(col_right, page_right)
     units: list = []
     cur: list = []
     for i, l in enumerate(L):
@@ -525,6 +530,27 @@ def unit_flat(block: TextBlock, unit: Unit) -> tuple[list, list]:
             seq.append((" ", trail.sid if trail else core[-1].sid))
             refs.append(trail)
     return seq, refs
+
+
+def char_index_at(block: TextBlock, pt) -> int:
+    """Position dans le texte éditable (paragraphes séparés par un retour) la plus proche du point
+    cliqué, calculée sur la position réelle des lettres du PDF."""
+    x, y = pt
+    best, best_d, base = 0, None, 0
+    for u in block.units:
+        seq, refs = unit_flat(block, u)
+        for i, r in enumerate(refs):
+            if r is None:
+                continue
+            b = r.bbox
+            dy = 0 if b.y0 <= y <= b.y1 else min(abs(y - b.y0), abs(y - b.y1))
+            dx = 0 if b.x0 <= x <= b.x1 else min(abs(x - b.x0), abs(x - b.x1))
+            d = (dy * 4 + dx)
+            if best_d is None or d < best_d:
+                best_d = d
+                best = base + i + (1 if x > (b.x0 + b.x1) / 2 else 0)
+        base += len(seq) + 1
+    return best
 
 
 def unit_starts(block: TextBlock, unit: Unit) -> list[int]:
@@ -792,7 +818,7 @@ class PdfDoc:
                     lst[-1][1] = x + w
                 else:
                     lst.append([x, x + w])
-            if t:
+            if t.strip():  # les espaces ne sont pas écrites : le lecteur PDF les déduit de l'écart
                 tw = writers.setdefault(st.color, fitz.TextWriter(page.rect))
                 tw.append((x, y), t, font=fc.font, fontsize=st.size)
         for (_, color), rects in runs_hl.items():
@@ -925,8 +951,8 @@ class PdfDoc:
         self._checkpoint()
         self._erase_chars(pno, redact, styles)
         found = self._page_chars(pno)
-        for ch in keep:  # un voisin (lettre ou espace) emporté par l'effacement est réécrit à l'identique
-            if not self._present(found, ch):
+        for ch in keep:  # un voisin emporté par l'effacement est réécrit à l'identique
+            if ch.c.strip() and not self._present(found, ch):
                 placed.append((ch.x, ch.y, ch.c, ch.sid))
         self._write_chars(page, pno, styles, placed, flows)
         self._touch(pno)
