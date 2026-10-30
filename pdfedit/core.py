@@ -68,6 +68,8 @@ SYSTEM_FONTS = {
                                      "DejaVuSerif-BoldItalic.ttf")),
 }
 ALIASES = {"helvetica": "arial", "times": "timesnewroman", "courier": "couriernew",
+           "nimbussans": "arial", "nimbusroman": "timesnewroman", "nimbusmono": "couriernew",
+           "liberationsansnarrow": "arialnarrow", "carlito": "calibri", "caladea": "cambria",
            "trebuchet": "trebuchetms", "segoe": "segoeui", "comicsans": "comicsansms"}
 GENERIC = {"sans": ("arial", "liberationsans", "dejavusans"),
            "serif": ("timesnewroman", "liberationserif", "dejavuserif"),
@@ -81,7 +83,7 @@ SUBSTITUTES = {
     "\u2022": "-", "\u0153": "oe", "\u0152": "OE", "\u20ac": "EUR", "\ufb00": "ff", "\ufb01": "fi",
     "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\u00a0": " ",
 }
-BULLETS = "•▪◦●○■□➢►-–—*"
+BULLETS = "•▪◦●○■□➢►"  # (un tiret en début de ligne peut venir du retour à la ligne)
 
 
 def _font_dirs() -> list[str]:
@@ -355,7 +357,7 @@ def build_blocks(page) -> list[TextBlock]:
                     if st not in sindex:
                         sindex[st] = len(styles)
                         styles.append(st)
-                    chars.append(Char(ch["c"], ox, oy, bb, sindex[st]))
+                    chars.append(Char(" " if ch["c"] in "\u00a0\u202f" else ch["c"], ox, oy, bb, sindex[st]))
             if any(c.c.strip() for c in chars):
                 frags.append((bi, horizontal, chars))
     if not frags:
@@ -370,13 +372,15 @@ def build_blocks(page) -> list[TextBlock]:
         info.append({"y": statistics.median(c.y for c in ink), "x0": min(c.bbox.x0 for c in ink),
                      "x1": max(c.bbox.x1 for c in ink), "size": fsize(chars)})
 
+    # Regroupement purement géométrique : l'ordre et le découpage internes du fichier changent
+    # après chaque modification et ne sont pas fiables.
     uf = _UF(len(frags))
-    by_raw: dict = {}
-    for i, (bi, hz, _) in enumerate(frags):
-        by_raw.setdefault((bi, hz), []).append(i)
-    for idxs in by_raw.values():
-        for i in idxs[1:]:
-            uf.union(i, idxs[0])
+    for i, (_, hz, _) in enumerate(frags):
+        if not hz:  # texte orienté : on garde le regroupement du lecteur
+            for j in range(i):
+                if not frags[j][1] and frags[j][0] == frags[i][0]:
+                    uf.union(i, j)
+                    break
     # même ligne de base et proches horizontalement -> même bloc (texte réécrit après coup)
     order = sorted(range(len(frags)), key=lambda i: (info[i]["y"], info[i]["x0"]))
     for a_pos, a in enumerate(order):
@@ -385,7 +389,7 @@ def build_blocks(page) -> list[TextBlock]:
         for b in order[a_pos + 1:]:
             if info[b]["y"] - info[a]["y"] > 0.3 * info[a]["size"]:
                 break
-            if not frags[b][1]:
+            if not frags[b][1] or abs(info[b]["y"] - info[a]["y"]) > 0.3 * min(info[a]["size"], info[b]["size"]):
                 continue
             s = max(info[a]["size"], info[b]["size"])
             gap = max(info[a]["x0"], info[b]["x0"]) - min(info[a]["x1"], info[b]["x1"])
@@ -408,19 +412,24 @@ def build_blocks(page) -> list[TextBlock]:
                    "pitch": statistics.median(pitches) if pitches else None})
     if len(gl) < 1500:
         gl.sort(key=lambda g: info[g["top"]]["y"])
+        gpitch: dict = {}  # interligne du groupe déjà reconstitué (racine -> pitch)
         for i, A in enumerate(gl):
             sa = info[A["bot"]]["size"]
-            limit = (A["pitch"] or 1.25 * sa) * 1.15
+            pa = gpitch.get(uf.find(A["root"]), A["pitch"])
+            # ligne suivante à l'interligne exact du paragraphe (c'est ainsi que l'appli écrit)
+            lo, hi = ((0.92 * pa, 1.08 * pa) if pa else (0.95 * sa, 1.6 * sa))
             for B in gl[i + 1:]:
                 dy = info[B["top"]]["y"] - info[A["bot"]]["y"]
-                if dy > limit:
-                    if info[B["top"]]["y"] - info[A["bot"]]["y"] > 4 * limit:
+                if dy > hi:
+                    if dy > 6 * hi:
                         break
                     continue
                 sb = info[B["top"]]["size"]
-                if dy > 0.3 * sa and 0.85 <= sb / sa <= 1.18 and abs(B["x0"] - A["x0"]) < 2 * sa \
+                if lo <= dy and 0.85 <= sb / sa <= 1.18 and abs(B["x0"] - A["x0"]) < 2 * sa \
                         and B["x0"] < A["x1"]:
                     uf.union(A["root"], B["root"])
+                    gpitch[uf.find(A["root"])] = pa or dy
+                    break
 
     final: dict = {}
     for i in range(len(frags)):
@@ -451,7 +460,8 @@ def build_blocks(page) -> list[TextBlock]:
         pitch = statistics.median(pitches) if pitches else size * 1.2
         blocks.append(TextBlock(rect, lines, styles, pitch, horizontal))
     blocks.sort(key=lambda b: (round(b.rect.y0), b.rect.x0))
-    page_right = max((b.rect.x1 for b in blocks), default=page.rect.x1)
+    # marge droite du texte : la plus à droite des blocs, et au moins ~1,5 cm du bord de la page
+    page_right = max([b.rect.x1 for b in blocks] + [page.rect.x1 - 0.1 * page.rect.width])
     for b in blocks:
         b.units = _segment(b, page_right)
     return blocks
@@ -475,8 +485,13 @@ def _segment(block: TextBlock, page_right: float) -> list[Unit]:
                   "fw": (first_word[-1].bbox.x1 - first_word[0].x) if first_word else 0.0})
     col_left = min(l["x0"] for l in L)
     col_right = max(l["x1"] for l in L)
-    near = sum(1 for l in L[:-1] if l["x1"] >= col_right - 0.03 * (col_right - col_left) - 2)
-    if not (len(L) >= 3 and near >= 2):  # peu d'indices d'une colonne : marge droite de la page
+    # Marge du bloc fiable si au moins 2 lignes ont été coupées « par manque de place »
+    # (le 1er mot de la ligne suivante n'y tenait pas) ; sinon marge droite de la page.
+    def full(a, b):  # le 1er mot de b aurait-il tenu au bout de a ? (même tolérance que la mise en page)
+        return a["x1"] + 0.25 * a["size"] + b["fw"] >= col_right - max(2.0, 0.4 * a["size"])
+
+    forced = sum(1 for a, b in zip(L, L[1:]) if full(a, b))
+    if forced < 2:
         col_right = max(col_right, page_right)
     units: list = []
     cur: list = []
@@ -484,9 +499,9 @@ def _segment(block: TextBlock, page_right: float) -> list[Unit]:
         new = not cur
         if cur:
             p = L[cur[-1]]
-            if p["rigid"] or l["rigid"] or l["y"] - p["y"] > 1.5 * block.pitch \
+            if p["rigid"] or l["rigid"] or l["y"] - p["y"] > 1.5 * max(block.pitch, 1.25 * p["size"]) \
                     or abs(l["size"] - p["size"]) > 0.15 * p["size"] \
-                    or p["x1"] + 0.3 * p["size"] + l["fw"] < col_right - 1 \
+                    or not full(p, l) \
                     or l["first"] in BULLETS:
                 new = True
             elif len(cur) >= 2 and abs(l["x0"] - L[cur[1]]["x0"]) > l["size"]:
@@ -604,6 +619,7 @@ class PdfDoc:
     _blocks: dict = field(default_factory=dict)
     _embedded: dict = field(default_factory=dict)
     _in_batch: bool = False
+    warning: str = ""
 
     # ---- ouverture / sauvegarde
     @classmethod
@@ -767,20 +783,13 @@ class PdfDoc:
         return self._embedded[key]
 
     def display_font(self, pno: int, st: CStyle) -> FontChoice:
-        """Police à afficher pour un style (d'origine si possible)."""
-        if st.original:
-            emb = self.embedded_font(pno, st.font)
-            if emb:
-                return emb
+        """Police utilisée pour écrire ce style : la police installée équivalente (Calibri, Arial,
+        Times New Roman…). Les polices intégrées aux PDF sont souvent partielles et mal indexées
+        (lettres fausses ou mélangées) : on ne s'en sert jamais pour écrire."""
         return system_font(st.font, st.family, st.bold, st.italic, st.face)
 
     def char_font(self, pno: int, st: CStyle, c: str) -> FontChoice:
-        """Police pour écrire le caractère c : d'origine si elle le contient, sinon équivalente."""
-        if st.original:
-            emb = self.embedded_font(pno, st.font)
-            if emb and emb.font.has_glyph(ord(c)):
-                return emb
-        return system_font(st.font, st.family, st.bold, st.italic, st.face)
+        return self.display_font(pno, st)
 
     def _glyph(self, pno: int, st: CStyle, c: str) -> tuple[FontChoice, str, float]:
         """(police, texte réellement écrit, largeur) pour un caractère."""
@@ -793,15 +802,23 @@ class PdfDoc:
 
     def _write_chars(self, page, pno: int, styles: list, placed, flows) -> None:
         """placed : [(x, y, c, sid)] à position fixe ; flows : [(x, y, [(c, sid)])] écrits à la suite."""
-        items = list(placed)
+        items = []
+        prev_end = prev_y = None
+        for x, y, c, sid in sorted(placed, key=lambda t: (round(t[1], 1), t[0])):
+            # lettres voisines remises à la suite (sinon une ligature fi/fl éclatée laisse un trou)
+            if prev_y is not None and abs(y - prev_y) < 0.3 and abs(x - prev_end) <= 1.5:
+                x = prev_end
+            items.append((x, y, c, sid))
+            prev_end, prev_y = x + self._glyph(pno, styles[sid], c)[2], y
         for x, y, chars in flows:
             for c, sid in chars:
                 items.append((x, y, c, sid))
                 x += self._glyph(pno, styles[sid], c)[2]
         runs_hl: dict = {}
         runs_ul: dict = {}
-        writers: dict = {}
-        for x, y, c, sid in items:
+        runs: list = []  # [(couleur, TextWriter)] dans l'ordre de lecture : ligne par ligne, de gauche à droite
+        cur_color = cur_y = None
+        for x, y, c, sid in sorted(items, key=lambda t: (round(t[1], 1), t[0])):
             st = styles[sid]
             fc, t, w = self._glyph(pno, st, c)
             if st.highlight:
@@ -819,13 +836,18 @@ class PdfDoc:
                     lst[-1][1] = x + w
                 else:
                     lst.append([x, x + w])
-            if t.strip():  # les espaces ne sont pas écrites : le lecteur PDF les déduit de l'écart
-                tw = writers.setdefault(st.color, fitz.TextWriter(page.rect))
-                tw.append((x, y), t, font=fc.font, fontsize=st.size)
+            if not t:
+                continue
+            same_line = cur_y is not None and abs(y - cur_y) < 0.3
+            # une espace reste dans le passage en cours (couleur sans importance) : pas d'espace isolée
+            if not (same_line and (cur_color == st.color or not t.strip())):
+                runs.append((st.color, fitz.TextWriter(page.rect)))
+                cur_color, cur_y = st.color, y
+            runs[-1][1].append((x, y), t, font=fc.font, fontsize=st.size)
         for (_, color), rects in runs_hl.items():
             for r in rects:
                 page.draw_rect(r, color=None, fill=color, width=0, overlay=True)
-        for color, tw in writers.items():
+        for color, tw in runs:
             tw.write_text(page, color=color)
         for (y, color, size), segs in runs_ul.items():
             for x0, x1 in segs:
@@ -833,14 +855,15 @@ class PdfDoc:
                 page.draw_line((x0, yy), (x1, yy), color=color, width=max(0.5, 0.06 * size))
 
     @staticmethod
-    def _redact_rect(ch: Char, full: bool = False) -> "fitz.Rect":
+    def _redact_rect(ch: Char, full: bool = False, size: float = 0.0) -> "fitz.Rect":
+        """Zone d'effacement d'une lettre : limitée à la hauteur réelle des lettres autour de la
+        ligne de base (les boîtes du PDF incluent l'interligne et touchent les lignes voisines)."""
         b = ch.bbox
+        s = size or 0.7 * b.height
         if full:
-            return fitz.Rect(b)
-        h = max(1.0, b.height)
+            return fitz.Rect(b.x0, ch.y - 0.62 * s, b.x1, ch.y + 0.08 * s)
         w = b.width
-        # bande verticale autour de la ligne de base, rognée sur les côtés : n'attrape pas les voisins
-        return fitz.Rect(b.x0 + 0.15 * w, max(b.y0, ch.y - 0.75 * h), b.x1 - 0.15 * w, min(b.y1, ch.y + 0.2 * h))
+        return fitz.Rect(b.x0 + 0.15 * w, ch.y - 0.5 * s, b.x1 - 0.15 * w, ch.y + 0.04 * s)
 
     def _page_chars(self, pno: int) -> dict:
         found: dict = {}
@@ -849,7 +872,8 @@ class PdfDoc:
             for l in b.get("lines", []):
                 for sp in l["spans"]:
                     for ch in sp.get("chars", []):
-                        k = (ch["c"], round(ch["origin"][0]), round(ch["origin"][1]))
+                        c = " " if ch["c"] in "\u00a0\u202f" else ch["c"]
+                        k = (c, round(ch["origin"][0]), round(ch["origin"][1]))
                         found[k] = found.get(k, 0) + 1
         return found
 
@@ -858,19 +882,53 @@ class PdfDoc:
         return any(found.get((ch.c, round(ch.x) + dx, round(ch.y) + dy), 0)
                    for dx in (-1, 0, 1) for dy in (-1, 0, 1))
 
+    def _page_glyphs(self, pno: int) -> list:
+        out = []
+        for b in self.doc[pno].get_text("rawdict", flags=_EXTRACT_FLAGS)["blocks"]:
+            for l in b.get("lines", []):
+                for sp in l["spans"]:
+                    for ch in sp.get("chars", []):
+                        if ch["c"].strip():
+                            out.append((ch["c"], round(ch["origin"][0]), round(ch["origin"][1]),
+                                        fitz.Rect(ch["bbox"]), ch["origin"]))
+        return out
+
     def _erase_chars(self, pno: int, chars: list, styles: list) -> None:
         """Efface précisément ces caractères (et leur soulignement / surlignage)."""
         page = self.doc[pno]
-        ink = [ch for ch in chars if ch.c.strip()]
-        for full in (False, True):  # 2e passe (zone complète) seulement pour ce qui a résisté
+        before: dict = {}
+        for c, x, y, _, _ in self._page_glyphs(pno):
+            before[(c, x, y)] = before.get((c, x, y), 0) + 1
+        ink = list(chars)  # espaces comprises : une espace oubliée couperait un mot réécrit
+        for full in (False, True):  # 2e passe (largeur complète) seulement pour ce qui a résisté
             if not ink:
                 break
             for ch in ink:
-                page.add_redact_annot(self._redact_rect(ch, full), fill=False, cross_out=False)
+                size = styles[ch.sid].size if ch.sid < len(styles) else 0.0
+                page.add_redact_annot(self._redact_rect(ch, full, size), fill=False, cross_out=False)
             page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
                                   graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
             found = self._page_chars(pno)
-            ink = [ch for ch in ink if self._present(found, ch)]
+            # les espaces « déduites » par le lecteur ne sont pas des caractères : on ne s'y acharne pas
+            ink = [ch for ch in ink if ch.c.strip() and self._present(found, ch)]
+        # L'effacement peut DÉCALER une lettre restante du même passage de texte (particularité du
+        # moteur PDF avec certaines polices) : toute lettre apparue à une nouvelle position est
+        # retirée ; l'original est ensuite réécrit à sa place par l'appelant.
+        for _ in range(3):
+            ghosts = []
+            seen: dict = {}
+            for c, x, y, bb, (ox, oy) in self._page_glyphs(pno):
+                seen[(c, x, y)] = seen.get((c, x, y), 0) + 1
+                if seen[(c, x, y)] > before.get((c, x, y), 0):
+                    ghosts.append((bb, ox, oy))
+            if not ghosts:
+                break
+            for bb, ox, oy in ghosts:
+                h = max(1.0, bb.height)
+                page.add_redact_annot(fitz.Rect(bb.x0 + 0.2 * bb.width, oy - 0.6 * h, bb.x1 - 0.2 * bb.width, oy + 0.1 * h),
+                                      fill=False, cross_out=False)
+            page.apply_redactions(images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+                                  graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0))
         deco = []
         for ch in chars:
             st = styles[ch.sid] if ch.sid < len(styles) else None
@@ -927,6 +985,13 @@ class PdfDoc:
             m = 0
             while m < min(len(O), len(N)) - k and (O[-1 - m].c, O[-1 - m].sid) == N[-1 - m]:
                 m += 1
+            if k < len(O) or k < len(N) or m:
+                # les espaces au bord d'une modification sont réécrites pour de vrai (une espace
+                # « déduite » par le lecteur disparaîtrait quand le mot voisin bouge)
+                while k > 0 and not O[k - 1].c.strip():
+                    k -= 1
+                while m > 0 and not O[len(O) - m].c.strip():
+                    m -= 1
             P, X, T = O[:k], O[k:len(O) - m], O[len(O) - m:]
             ins = N[k:len(N) - m]
             if not shift and not X and not ins:
@@ -937,25 +1002,40 @@ class PdfDoc:
             shift_tail = bool(T) and (shift or abs(delta) > 0.05)
             redact += X + (T if shift_tail else []) + (P if shift else [])
             keep += ([] if shift else P) + ([] if shift_tail else T)
+            # ce qui est réécrit l'est « à la suite » (largeurs réelles) : pas de trou au milieu
+            # d'un mot (ligatures fi/fl éclatées, crénage), comme le ferait un traitement de texte
             if shift:
-                placed += [(ch.x + dx, ch.y + ly + dy, ch.c, ch.sid) for ch in P]
+                if P:
+                    flows.append((P[0].x + dx, sy + ly + dy, [(ch.c, ch.sid) for ch in P]))
+                sx = (P[0].x + self._width(pno, styles, [(c.c, c.sid) for c in P])) if P else sx
             if ins:
                 flows.append((sx + dx, sy + ly + dy, ins))
             if shift_tail:
-                placed += [(ch.x + delta + dx, ch.y + ly + dy, ch.c, ch.sid) for ch in T]
+                tx0 = sx + self._width(pno, styles, ins) if (ins or shift) else T[0].x + delta
+                flows.append((tx0 + dx, sy + ly + dy, [(ch.c, ch.sid) for ch in T]))
         for li, line in enumerate(block.lines):
             if li not in used:
                 redact += _rstrip(line)
         if not (redact or placed or flows):
             return False
         page = self.doc[pno]
+        gone = {id(ch) for ch in redact}
+        others = [(ch, b) for b in self.text_blocks(pno) for line in b.lines for ch in line
+                  if id(ch) not in gone and ch.c.strip()]
         self._checkpoint()
         self._erase_chars(pno, redact, styles)
         found = self._page_chars(pno)
-        for ch in keep:  # un voisin emporté par l'effacement est réécrit à l'identique
-            if ch.c.strip() and not self._present(found, ch):
+        for ch in keep:  # un voisin (lettre ou espace) emporté par l'effacement est réécrit à l'identique
+            if not self._present(found, ch):
                 placed.append((ch.x, ch.y, ch.c, ch.sid))
+        restore: dict = {}
+        kept = {id(ch) for ch in keep}
+        for ch, b in others:  # filet de sécurité : rien d'autre sur la page ne doit disparaître
+            if id(ch) not in kept and not self._present(found, ch):
+                restore.setdefault(id(b.styles), (b.styles, []))[1].append((ch.x, ch.y, ch.c, ch.sid))
         self._write_chars(page, pno, styles, placed, flows)
+        for sts, items in restore.values():
+            self._write_chars(page, pno, sts, items, [])
         self._touch(pno)
         return True
 
@@ -1017,6 +1097,9 @@ class PdfDoc:
         while q < min(len(old), len(new)) - p and old[-1 - q] == new[-1 - q]:
             q += 1
         L = max(k for k, s in enumerate(starts) if s <= p)
+        # la ligne précédente peut reprendre des mots (suppression en début de ligne, comme Word) ;
+        # sa coupure d'origine est conservée si elle reste valable
+        L = max(0, L - 1)
         diff = len(new) - len(old)
         out = [(u.lines[k], [(c.c, c.sid) for c in lines[k]]) for k in range(L)]
         def mapped(s):  # position d'origine -> position dans le nouveau texte (hors zone modifiée)
@@ -1107,6 +1190,22 @@ class PdfDoc:
                 shift -= len(mid_old[j].lines) * mid_old[j].pitch
         for u in units[len(units) - b:]:
             targets += keep_unit(u, shift)
+        self.warning = ""
+        new_lines = [t for t in targets if t[3] and any(c.strip() for c, _ in t[3])]
+        if new_lines:
+            last = max(new_lines, key=lambda t: t[2])
+            size = max(styles[sid].size for _, sid in last[3])
+            bottom = last[2] + offset[1] + 0.22 * size  # bas des lettres (jambages)
+            if bottom > max(_rstrip(l)[-1].y for l in block.lines) + 1:
+                for o in self.text_blocks(pno):
+                    if o is block or not o.lines or o.rect.x1 < block.rect.x0 or o.rect.x0 > block.rect.x1:
+                        continue
+                    first = next(c for c in o.lines[0] if c.c.strip())
+                    top = first.y - 0.72 * o.styles[first.sid].size  # haut des lettres
+                    if top > block.rect.y0 and top < bottom:
+                        self.warning = ("Le paragraphe s'est allongé et chevauche le texte situé dessous "
+                                        "(le reste de la page ne bouge pas). Ctrl+Z pour annuler.")
+                        break
         return self.apply_lines(pno, block, targets, styles, offset)
 
     # ---- compatibilité / raccourcis
@@ -1129,9 +1228,17 @@ class PdfDoc:
         garde le style de celui qu'il remplace."""
         old = self.paragraphs(block)
         paras = []
-        for i, para in enumerate(new_text.split("\n")):
+        for i, text in enumerate(new_text.split("\n")):
             o = old[min(i, len(old) - 1)] or [(" ", block.lines[0][0].sid)]
-            paras.append([(c, o[min(j, len(o) - 1)][1]) for j, c in enumerate(para)])
+            k = 0
+            while k < min(len(o), len(text)) and o[k][0] == text[k]:
+                k += 1
+            m = 0
+            while m < min(len(o), len(text)) - k and o[-1 - m][0] == text[-1 - m]:
+                m += 1
+            sid = o[k - 1][1] if k else o[min(k, len(o) - 1)][1]
+            mid = [(c, sid) for c in text[k:len(text) - m]]
+            paras.append(o[:k] + mid + (o[len(o) - m:] if m else []))
         return self.edit_block(pno, block, paras, list(block.styles), offset)
 
     # ---- rechercher / remplacer
