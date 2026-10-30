@@ -2,6 +2,8 @@ name: tests
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   test:
     strategy:
@@ -22,10 +24,25 @@ jobs:
       - name: Dependances
         run: pip install -r requirements.txt pytest
       - name: Tests
-        run: python -m pytest -q -rA
+        shell: bash
+        run: |
+          mkdir -p shots
+          set -o pipefail
+          python -m pytest -q -rA --tb=short 2>&1 | tee shots/pytest.txt
       - name: Captures d'ecran
         if: always()
-        run: python tools/screenshots.py shots
+        shell: bash
+        run: python tools/screenshots.py shots 2>&1 | tee shots/screenshots.txt
+      - name: Publier les resultats sur la branche ci-${{ runner.os }}
+        if: always()
+        shell: bash
+        run: |
+          cd shots
+          git init -q -b ci
+          git config user.name ci && git config user.email ci@localhost
+          echo "${{ github.sha }}" > SHA.txt
+          git add -A && git commit -q -m "CI ${{ github.sha }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" ci:ci-${{ runner.os }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
