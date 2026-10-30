@@ -6,7 +6,7 @@
 
 Prérequis : Python 3.10 ou plus récent.
 
-- **Windows** : double-clic sur `lancer.bat`. Au premier lancement, il demande l'identifiant et le mot de passe du proxy (non enregistrés), installe les dépendances via le proxy, puis démarre l'appli. Les lancements suivants sont directs. Pour forcer une réinstallation, supprimez le dossier `.venv`.
+- **Windows** : double-clic sur `lancer.bat`. Au premier lancement, il installe les dépendances par connexion directe ; si ça ne passe pas (réseau d'entreprise), il demande l'identifiant et le mot de passe du proxy (non enregistrés) et réessaie par le proxy. Les lancements suivants sont directs. En cas de souci, `lancer.bat debug` garde la fenêtre ouverte et affiche les erreurs. Pour forcer une réinstallation, supprimez le dossier `.venv`.
 - **Autres / manuel** :
   ```bash
   pip install -r requirements.txt
