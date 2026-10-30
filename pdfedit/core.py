@@ -15,6 +15,7 @@ import dataclasses
 import functools
 import os
 import statistics
+import unicodedata
 from dataclasses import dataclass, field
 
 try:
@@ -279,6 +280,14 @@ _EXTRACT_FLAGS = getattr(fitz, "TEXTFLAGS_RAWDICT", getattr(fitz, "TEXTFLAGS_DIC
     & ~getattr(fitz, "TEXT_PRESERVE_LIGATURES", 0)
 
 
+def _canon(c: str) -> str:
+    """Caractère relu -> forme canonique (Windows relit « ; » en U+037E et l'espace en insécable
+    quand plusieurs caractères partagent le même dessin dans la police)."""
+    if c in "\u00a0\u202f\u2007":
+        return " "
+    return unicodedata.normalize("NFC", c) if len(c) == 1 else c
+
+
 def _color_tuple(c: int) -> tuple:
     return (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
 
@@ -357,7 +366,7 @@ def build_blocks(page) -> list[TextBlock]:
                     if st not in sindex:
                         sindex[st] = len(styles)
                         styles.append(st)
-                    chars.append(Char(" " if ch["c"] in "\u00a0\u202f" else ch["c"], ox, oy, bb, sindex[st]))
+                    chars.append(Char(_canon(ch["c"]), ox, oy, bb, sindex[st]))
             if any(c.c.strip() for c in chars):
                 frags.append((bi, horizontal, chars))
     if not frags:
@@ -872,8 +881,7 @@ class PdfDoc:
             for l in b.get("lines", []):
                 for sp in l["spans"]:
                     for ch in sp.get("chars", []):
-                        c = " " if ch["c"] in "\u00a0\u202f" else ch["c"]
-                        k = (c, round(ch["origin"][0]), round(ch["origin"][1]))
+                        k = (_canon(ch["c"]), round(ch["origin"][0]), round(ch["origin"][1]))
                         found[k] = found.get(k, 0) + 1
         return found
 
@@ -889,7 +897,7 @@ class PdfDoc:
                 for sp in l["spans"]:
                     for ch in sp.get("chars", []):
                         if ch["c"].strip():
-                            out.append((ch["c"], round(ch["origin"][0]), round(ch["origin"][1]),
+                            out.append((_canon(ch["c"]), round(ch["origin"][0]), round(ch["origin"][1]),
                                         fitz.Rect(ch["bbox"]), ch["origin"]))
         return out
 
@@ -1019,9 +1027,12 @@ class PdfDoc:
         if not (redact or placed or flows):
             return False
         page = self.doc[pno]
-        gone = {id(ch) for ch in redact}
+        def key(ch):  # par position : les blocs peuvent avoir été relus depuis (remplacer tout)
+            return ch.c, round(ch.x, 1), round(ch.y, 1)
+
+        gone = {key(ch) for ch in redact}
         others = [(ch, b) for b in self.text_blocks(pno) for line in b.lines for ch in line
-                  if id(ch) not in gone and ch.c.strip()]
+                  if key(ch) not in gone and ch.c.strip()]
         self._checkpoint()
         self._erase_chars(pno, redact, styles)
         found = self._page_chars(pno)
@@ -1029,9 +1040,9 @@ class PdfDoc:
             if not self._present(found, ch):
                 placed.append((ch.x, ch.y, ch.c, ch.sid))
         restore: dict = {}
-        kept = {id(ch) for ch in keep}
+        kept = {key(ch) for ch in keep}
         for ch, b in others:  # filet de sécurité : rien d'autre sur la page ne doit disparaître
-            if id(ch) not in kept and not self._present(found, ch):
+            if key(ch) not in kept and not self._present(found, ch):
                 restore.setdefault(id(b.styles), (b.styles, []))[1].append((ch.x, ch.y, ch.c, ch.sid))
         self._write_chars(page, pno, styles, placed, flows)
         for sts, items in restore.values():

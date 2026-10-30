@@ -484,6 +484,7 @@ class Canvas(QWidget):
     error = Signal(str)
     pageChanged = Signal(int)
     frameChanged = Signal()   # éditeur ouvert / fermé / style sous le curseur
+    warn = Signal(str)
 
     def __init__(self, area: QScrollArea):
         super().__init__()
@@ -897,6 +898,8 @@ class Canvas(QWidget):
         self.frameChanged.emit()
         if ok:
             self.edited.emit()
+            if getattr(self.pdf, "warning", ""):
+                self.warn.emit(self.pdf.warning)
 
     def close_editor(self, commit: bool) -> bool:
         """Ferme l'éditeur en cours. Renvoie False s'il reste ouvert (texte qui déborde)."""
@@ -1098,6 +1101,7 @@ class MainWindow(QMainWindow):
         self.canvas.edited.connect(self.on_edited)
         self.canvas.message.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.canvas.error.connect(lambda m: QMessageBox.warning(self, APP, m))
+        self.canvas.warn.connect(self.show_warning)
         self.canvas.pageChanged.connect(self.on_page_changed)
         self.canvas.frameChanged.connect(self.sync_format)
         self.area.verticalScrollBar().valueChanged.connect(lambda _: self.canvas.update_current())
@@ -1373,6 +1377,12 @@ class MainWindow(QMainWindow):
             sb.addPermanentWidget(w)
         self._words = 0
 
+    def show_warning(self, msg: str) -> None:
+        self.statusBar().setStyleSheet("QStatusBar{background:#fde7e9;border-top:1px solid #d4d4d4;}")
+        self.statusBar().showMessage("⚠ " + msg, 15000)
+        QTimer.singleShot(15000, lambda: self.statusBar().setStyleSheet(
+            "QStatusBar{background:#f3f3f3;border-top:1px solid #d4d4d4;}"))
+
     # ------------------------------------------------------------------ mise en forme
     def _clip(self, op: str) -> None:
         fr = self.canvas.frame
@@ -1446,7 +1456,7 @@ class MainWindow(QMainWindow):
         else:
             label = "Police d'origine"
             if fr and st.font:
-                label = self.pdf.display_font(fr.pno, st).label
+                label = f"{self.pdf.display_font(fr.pno, st).label} (police du PDF)"
             self.face_box.setItemText(0, label)
             self.face_box.setCurrentIndex(0)
         size = f"{st.size:g}".replace(".", ",")
