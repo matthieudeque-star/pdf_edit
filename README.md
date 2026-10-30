@@ -45,9 +45,9 @@ Rendu uniquement des pages visibles, cache de 14 pages, préchargement des pages
 
 Un PDF ne contient pas de paragraphes, seulement des caractères positionnés : PDF Édit les reconstitue d'après leur position.
 
-- Texte ajouté : police d'origine du PDF si elle contient les caractères tapés (un PDF n'embarque souvent que les lettres utilisées), sinon police Windows équivalente (Calibri, Arial, Times New Roman…). La liste des polices du ruban ne montre que les polices installées utilisables.
+- Polices : le texte réécrit utilise la police installée sur le PC qui correspond à celle du PDF (Calibri, Arial, Times New Roman…). Pour un PDF fait avec Word, c'est la même police, donc le résultat est identique. Les polices intégrées aux PDF ne sont jamais réutilisées pour écrire : elles sont souvent partielles et donnent des lettres fausses. La liste du ruban montre les polices installées utilisables.
 - Les lignes réorganisées sont écrites alignées à gauche (un paragraphe justifié perd la justification sur les lignes modifiées).
-- Si un paragraphe gagne une ligne, elle s'ajoute dessous dans le même bloc ; le contenu situé plus bas sur la page n'est pas poussé (il peut y avoir chevauchement).
+- Si un paragraphe gagne une ligne, elle s'ajoute dessous ; le contenu situé plus bas sur la page n'est pas poussé. Si les textes se touchent, un avertissement s'affiche en bas de la fenêtre (Ctrl+Z pour annuler).
 - Tableaux et colonnes : chaque ligne est éditée en place, sans retour à la ligne.
 - PDF scannés (images) : pas d'OCR. Texte vertical ou incliné et pages pivotées : non éditables.
 
@@ -58,7 +58,7 @@ pip install pytest
 python -m pytest
 ```
 
-Les tests tournent aussi automatiquement sur GitHub (Windows et Linux) à chaque modification, avec des captures d'écran de l'appli publiées sur les branches `ci-Windows` et `ci-Linux`.
+Un test « aléatoire » enchaîne des centaines d'ajouts / suppressions de mots et vérifie que le texte est exactement celui attendu et que rien d'autre ne bouge. Les tests tournent aussi automatiquement sur GitHub (Windows et Linux) à chaque modification, avec des captures d'écran de l'appli publiées sur les branches `ci-Windows` et `ci-Linux`.
 
 ## Créer un .exe (Windows)
 

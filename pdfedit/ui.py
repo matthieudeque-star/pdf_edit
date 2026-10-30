@@ -191,6 +191,7 @@ class TextFrame(QWidget):
         f.setFontItalic(st.italic)
         f.setFontUnderline(st.underline)
         f.setFontHintingPreference(QFont.HintingPreference.PreferNoHinting)  # largeurs fidèles au PDF
+        f.setFontKerning(False)  # le PDF est écrit sans crénage : mêmes retours à la ligne qu'à l'écran
         f.setForeground(QColor.fromRgbF(*st.color))
         f.setBackground(QColor.fromRgbF(*st.highlight) if st.highlight else QBrush(Qt.BrushStyle.NoBrush))
         f.setProperty(PROP, sid)

@@ -1213,9 +1213,9 @@ class PdfDoc:
                         continue
                     first = next(c for c in o.lines[0] if c.c.strip())
                     top = first.y - 0.72 * o.styles[first.sid].size  # haut des lettres
-                    if top > block.rect.y0 and top < bottom:
-                        self.warning = ("Le paragraphe s'est allongé et chevauche le texte situé dessous "
-                                        "(le reste de la page ne bouge pas). Ctrl+Z pour annuler.")
+                    if top > block.rect.y0 and top < bottom + 0.3 * size:
+                        self.warning = ("Le paragraphe s'est allongé et touche le texte situé dessous "
+                                        "(le reste de la page ne bouge pas). Raccourcissez-le, ou Ctrl+Z.")
                         break
         return self.apply_lines(pno, block, targets, styles, offset)
 
