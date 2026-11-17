@@ -1,0 +1,5 @@
+[(6, 'cid', 'Type0', 'Nimbus Sans Bold', 'F0', 'Identity-H'), (12, 'cid', 'Type0', 'Nimbus Sans Regular', 'F1', 'Identity-H'), (18, 'cid', 'Type0', 'Charis SIL Italic', 'F2', 'Identity-H')]
+'NimbusSans-Bold' flags=20 fam=sans -> Liberation Sans emb=False
+'NimbusSans-Regular' flags=4 fam=sans -> Liberation Sans emb=False
+'NimbusSans-Regular' flags=4 fam=sans -> Liberation Sans emb=False
+'CharisSIL-Italic' flags=6 fam=serif -> Liberation Serif emb=False
