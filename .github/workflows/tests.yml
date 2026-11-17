@@ -25,6 +25,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "QT_QPA_FONTDIR=C:\\Windows\\Fonts" >> $GITHUB_ENV
+      - name: Verifier l'installeur Windows (connexion directe)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PDFEDIT_NONINTERACTIVE: "1"
+        run: |
+          powershell -NoProfile -Command "iex ([IO.File]::ReadAllText((Join-Path (Get-Location) 'installer.ps1')))"
+          if not exist ".venv\installe.ok" exit 1
+          .venv\Scripts\python.exe -c "import pymupdf, PySide6; print('installeur OK')"
       - name: Dependances
         run: pip install -r requirements.txt pytest
       - name: Tests
