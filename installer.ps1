@@ -1,7 +1,7 @@
 ﻿# Installation de PDF Edit (appelée par lancer.bat au premier lancement).
 # 1) connexion directe ; 2) si elle échoue, proxy de l'entreprise avec identifiants (non enregistrés).
 $ErrorActionPreference = 'Continue'
-$defaultProxy = 'internetto365.encara.local.ads:8080'
+$defaultProxy = 'interneto365.encara.local.ads:8080'
 $interactive = -not $env:PDFEDIT_NONINTERACTIVE
 
 Write-Host '=== Premiere installation de PDF Edit ===' -ForegroundColor Cyan
