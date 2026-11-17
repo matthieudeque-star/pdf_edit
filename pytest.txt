@@ -1,0 +1,33 @@
+.............................                                            [100%]
+=================================== PASSES ====================================
+=========================== short test summary info ===========================
+PASSED tests/test_core.py::test_lines_written_separately_are_one_block
+PASSED tests/test_core.py::test_only_changed_chars_are_touched
+PASSED tests/test_core.py::test_word_like_reflow_inside_paragraph_only
+PASSED tests/test_core.py::test_lines_before_edit_do_not_move
+PASSED tests/test_core.py::test_delete_words_pulls_next_line_up
+PASSED tests/test_core.py::test_selection_style_only
+PASSED tests/test_core.py::test_underline_and_highlight_roundtrip
+PASSED tests/test_core.py::test_find_and_replace_all_single_undo
+PASSED tests/test_core.py::test_undo_redo
+PASSED tests/test_core.py::test_no_change_does_nothing
+PASSED tests/test_core.py::test_move_block
+PASSED tests/test_core.py::test_new_paragraph_and_delete_paragraph
+PASSED tests/test_core.py::test_punctuation_and_apostrophes
+PASSED tests/test_core.py::test_fonts
+PASSED tests/test_core.py::test_change_font_face
+PASSED tests/test_core.py::test_add_text_and_overflow
+PASSED tests/test_core.py::test_erase_highlight_rect
+PASSED tests/test_core.py::test_page_operations
+PASSED tests/test_core.py::test_save_roundtrip_same_path
+PASSED tests/test_core.py::test_realistic_sample
+PASSED tests/test_fuzz.py::test_random_edits[1]
+PASSED tests/test_fuzz.py::test_random_edits[4]
+PASSED tests/test_fuzz.py::test_random_edits[9]
+PASSED tests/test_fuzz.py::test_random_edits[15]
+PASSED tests/test_fuzz.py::test_random_edits[23]
+PASSED tests/test_ui_smoke.py::test_open_render
+PASSED tests/test_ui_smoke.py::test_click_type_commit
+PASSED tests/test_ui_smoke.py::test_ribbon_formats_selection_only
+PASSED tests/test_ui_smoke.py::test_text_box_and_find_replace
+29 passed in 7.94s

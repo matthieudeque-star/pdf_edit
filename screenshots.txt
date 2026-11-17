@@ -1,0 +1,8 @@
+capture 01_ouverture.png
+capture 02_clic_dans_le_texte.png
+capture 03_saisie.png
+capture 04_mise_en_forme_selection.png
+capture 05_valide.png
+capture 06_reedition.png
+capture 07_rechercher_remplacer.png
+capture 08_onglet_insertion.png
